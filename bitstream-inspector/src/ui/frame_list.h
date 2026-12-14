@@ -24,10 +24,14 @@ class FrameList {
   void refresh();
   void updateHeaders();
   void select(int index, bool ensure_visible);
+  // Selects without sending WM_APP_FRAME_CHANGED (used while playing so the
+  // heavy per-frame pane updates stay off the playback path).
+  void selectQuiet(int index, bool ensure_visible);
   int selected() const;
   LRESULT handleNotify(NMHDR* hdr);
 
  private:
+  void applySelection(int index, bool ensure_visible);
   void onGetDispInfo(NMLVDISPINFOW* di);
   LRESULT onCustomDraw(NMLVCUSTOMDRAW* cd);
 
@@ -36,6 +40,7 @@ class FrameList {
   const Stream* stream_ = nullptr;
   std::wstring text_;
   int last_selected_ = -1;
+  bool suppress_notify_ = false;
 };
 
 }  // namespace ui

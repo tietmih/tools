@@ -23,6 +23,8 @@ class ChartView {
   void setQuality(const std::vector<bs::QualitySample>* samples);
   void setBitWindow(int seconds);
   void invalidate();
+  // Restores the full stream range (mouse double-click also does this).
+  void resetZoom();
 
  private:
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam,
@@ -33,6 +35,16 @@ class ChartView {
   void paintCpb(HDC dc, const RECT& rc);
   void paintQuality(HDC dc, const RECT& rc);
   void onClick(HWND hwnd, int x, int y);
+  void drawHoverOverlay(HDC dc, const RECT& rc);
+  void drawTooltip(HDC dc, const RECT& rc);
+  std::vector<std::wstring> tooltipLines(int frame) const;
+  int viewFirst() const;
+  int viewSpan() const;
+  void setView(int first, int span);
+  int frameAtX(int x, int left, int width) const;
+  int xForFrame(int frame, int left, int width) const;
+  void zoomAt(int x, int notches, const RECT& rc);
+  void ensureSelectedVisible();
 
   HWND hwnd_ = nullptr;
   HWND parent_ = nullptr;
@@ -41,6 +53,17 @@ class ChartView {
   ChartMode mode_ = ChartMode::FrameSize;
   const std::vector<bs::QualitySample>* quality_ = nullptr;
   int bit_window_sec_ = 1;
+  // Horizontal view: view_span_ 0 means the whole stream.
+  int view_first_ = 0;
+  int view_span_ = 0;
+  int hover_frame_ = -1;
+  int hover_x_ = 0;
+  int hover_y_ = 0;
+  bool tracking_ = false;
+  bool dragging_ = false;
+  int drag_start_x_ = 0;
+  int drag_view_first_ = 0;
+  int drag_view_span_ = 0;
 };
 
 }  // namespace ui

@@ -1,6 +1,8 @@
 #include "ui/video_view.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 
 #include "ui/lang.h"
 #include "ui/ui_util.h"
@@ -14,7 +16,7 @@ const wchar_t kClassName[] = L"BsVideoView";
 void VideoView::create(HWND parent, HINSTANCE inst, int id) {
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
-  wc.style = CS_HREDRAW | CS_VREDRAW;
+  wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
   wc.lpfnWndProc = &VideoView::wndProc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -43,19 +45,27 @@ LRESULT CALLBACK VideoView::wndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
 void VideoView::setImage(ImageData image, const std::wstring& note) {
   image_ = std::move(image);
+  image_rect_ = {};
   note_ = note;
   message_.clear();
   probe_ = Probe();
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  clampPan(client);
+  buffer_valid_ = false;
+  refreshProbe();
   paintNow();
 }
 
 void VideoView::setComponent(int component) {
   component_ = std::max(0, std::min(3, component));
+  buffer_valid_ = false;
   paintNow();
 }
 
 void VideoView::setOverlay(std::vector<bs::OverlayLine> lines) {
   overlay_ = std::move(lines);
+  buffer_valid_ = false;
   paintNow();
 }
 
@@ -65,11 +75,165 @@ void VideoView::clear(const std::wstring& message) {
   probe_ = Probe();
   note_.clear();
   message_ = message;
+  zoom_scale_ = 0.0;
+  pan_x_ = 0.0;
+  pan_y_ = 0.0;
+  dragging_ = false;
+  last_mouse_x_ = -1;
+  last_mouse_y_ = -1;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::zoomIn() { zoomStep(1.25); }
+void VideoView::zoomOut() { zoomStep(1.0 / 1.25); }
+
+void VideoView::zoomFit() {
+  zoom_scale_ = 0.0;
+  pan_x_ = 0.0;
+  pan_y_ = 0.0;
+  buffer_valid_ = false;
+  refreshProbe();
+  paintNow();
+}
+
+void VideoView::zoomActual() {
+  zoom_scale_ = 1.0;
+  pan_x_ = 0.0;
+  pan_y_ = 0.0;
+  buffer_valid_ = false;
+  refreshProbe();
+  paintNow();
+}
+
+void VideoView::setCrosshair(bool on) {
+  if (crosshair_ == on) return;
+  crosshair_ = on;
+  paintNow();
+}
+
+void VideoView::setMagnifier(bool on) {
+  if (magnifier_ == on) return;
+  magnifier_ = on;
   paintNow();
 }
 
 void VideoView::paintNow() {
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+double VideoView::fitScale(const RECT& client) const {
+  const int client_w = client.right - client.left;
+  const int client_h = client.bottom - client.top;
+  if (client_w <= 0 || client_h <= 0 || image_.width <= 0 || image_.height <= 0)
+    return 0.0;
+  const int margin = px(4);
+  const double sx = static_cast<double>(client_w - 2 * margin) / image_.width;
+  const double sy = static_cast<double>(client_h - 2 * margin) / image_.height;
+  return std::min(sx, sy);
+}
+
+RECT VideoView::displayRect(const RECT& client) const {
+  RECT rect = {};
+  if (image_.width <= 0 || image_.height <= 0) return rect;
+  const double fit = fitScale(client);
+  double scale = zoom_scale_ > 0.0 ? zoom_scale_ : fit;
+  if (scale <= 0.0) return rect;
+  const int client_w = client.right - client.left;
+  const int client_h = client.bottom - client.top;
+  const int draw_w = std::max(1, static_cast<int>(image_.width * scale + 0.5));
+  const int draw_h = std::max(1, static_cast<int>(image_.height * scale + 0.5));
+  double x = (client_w - draw_w) / 2.0 + pan_x_;
+  double y = (client_h - draw_h) / 2.0 + pan_y_;
+  if (draw_w <= client_w)
+    x = (client_w - draw_w) / 2.0;
+  else
+    x = std::min(std::max(x, static_cast<double>(client_w - draw_w)), 0.0);
+  if (draw_h <= client_h)
+    y = (client_h - draw_h) / 2.0;
+  else
+    y = std::min(std::max(y, static_cast<double>(client_h - draw_h)), 0.0);
+  const long left = std::lround(x);
+  const long top = std::lround(y);
+  rect = {left, top, left + draw_w, top + draw_h};
+  return rect;
+}
+
+void VideoView::clampPan(const RECT& client) {
+  if (image_.width <= 0 || image_.height <= 0) {
+    pan_x_ = 0.0;
+    pan_y_ = 0.0;
+    return;
+  }
+  const double scale = zoom_scale_ > 0.0 ? zoom_scale_ : fitScale(client);
+  if (scale <= 0.0) return;
+  const int client_w = client.right - client.left;
+  const int client_h = client.bottom - client.top;
+  const double draw_w = image_.width * scale;
+  const double draw_h = image_.height * scale;
+  if (draw_w <= client_w) {
+    pan_x_ = 0.0;
+  } else {
+    const double limit = (draw_w - client_w) / 2.0;
+    pan_x_ = std::min(std::max(pan_x_, -limit), limit);
+  }
+  if (draw_h <= client_h) {
+    pan_y_ = 0.0;
+  } else {
+    const double limit = (draw_h - client_h) / 2.0;
+    pan_y_ = std::min(std::max(pan_y_, -limit), limit);
+  }
+}
+
+void VideoView::refreshProbe() {
+  if (last_mouse_x_ >= 0 && last_mouse_y_ >= 0)
+    updateProbe(last_mouse_x_, last_mouse_y_);
+  else
+    probe_ = Probe();
+}
+
+void VideoView::zoomStep(double factor) {
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  int x = (client.right - client.left) / 2;
+  int y = (client.bottom - client.top) / 2;
+  if (last_mouse_x_ >= 0 && last_mouse_y_ >= 0) {
+    x = last_mouse_x_;
+    y = last_mouse_y_;
+  }
+  zoomAt(factor, x, y);
+}
+
+void VideoView::zoomAt(double factor, int client_x, int client_y) {
+  if (image_.width <= 0 || image_.height <= 0) return;
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  const double fit = fitScale(client);
+  if (fit <= 0.0) return;
+  const double current = zoom_scale_ > 0.0 ? zoom_scale_ : fit;
+  const double next = std::min(std::max(current * factor, fit), 32.0);
+  if (std::fabs(next - fit) < 1e-6) {
+    zoom_scale_ = 0.0;
+    pan_x_ = 0.0;
+    pan_y_ = 0.0;
+  } else {
+    const RECT rect = displayRect(client);
+    double u = (client_x - rect.left) / current;
+    double v = (client_y - rect.top) / current;
+    if (client_x < rect.left || client_x >= rect.right) u = image_.width / 2.0;
+    if (client_y < rect.top || client_y >= rect.bottom) v = image_.height / 2.0;
+    zoom_scale_ = next;
+    const double base_x =
+        (client.right - client.left - image_.width * next) / 2.0;
+    const double base_y =
+        (client.bottom - client.top - image_.height * next) / 2.0;
+    pan_x_ = client_x - u * next - base_x;
+    pan_y_ = client_y - v * next - base_y;
+    clampPan(client);
+  }
+  buffer_valid_ = false;
+  refreshProbe();
+  paintNow();
 }
 
 int VideoView::samplePlane(int plane, int x, int y) const {
@@ -89,6 +253,9 @@ int VideoView::samplePlane(int plane, int x, int y) const {
 
 bool VideoView::updateProbe(int client_x, int client_y) {
   probe_ = Probe();
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  image_rect_ = displayRect(client);
   if (image_.bgra.empty() || image_rect_.right <= image_rect_.left ||
       image_rect_.bottom <= image_rect_.top)
     return false;
@@ -121,13 +288,61 @@ bool VideoView::updateProbe(int client_x, int client_y) {
   return true;
 }
 
-void VideoView::paintTo(HDC target, const RECT& rc) {
+VideoView::~VideoView() { releaseBuffer(); }
+
+void VideoView::releaseBuffer() {
+  if (buffer_dc_) {
+    if (buffer_bitmap_) {
+      SelectObject(buffer_dc_, buffer_old_);
+      DeleteObject(buffer_bitmap_);
+    }
+    DeleteDC(buffer_dc_);
+  }
+  buffer_dc_ = nullptr;
+  buffer_bitmap_ = nullptr;
+  buffer_old_ = nullptr;
+  buffer_w_ = 0;
+  buffer_h_ = 0;
+  buffer_valid_ = false;
+}
+
+bool VideoView::ensureBuffer(int width, int height) {
+  if (buffer_dc_ && buffer_w_ == width && buffer_h_ == height) return true;
+  releaseBuffer();
+  if (!hwnd_) return false;
+  HDC screen = GetDC(hwnd_);
+  if (!screen) return false;
+  buffer_dc_ = CreateCompatibleDC(screen);
+  buffer_bitmap_ = CreateCompatibleBitmap(screen, width, height);
+  ReleaseDC(hwnd_, screen);
+  if (!buffer_dc_ || !buffer_bitmap_) {
+    releaseBuffer();
+    return false;
+  }
+  buffer_old_ = SelectObject(buffer_dc_, buffer_bitmap_);
+  buffer_w_ = width;
+  buffer_h_ = height;
+  buffer_valid_ = false;
+  return true;
+}
+
+RECT VideoView::probeRect() const {
+  RECT rect = {};
+  if (image_rect_.right <= image_rect_.left ||
+      image_rect_.bottom <= image_rect_.top)
+    return rect;
+  rect.left = image_rect_.left + px(4);
+  rect.top = image_rect_.bottom - px(24);
+  rect.right = image_rect_.right - px(4);
+  rect.bottom = image_rect_.bottom;
+  return rect;
+}
+
+void VideoView::renderBase(HDC target, const RECT& rc) {
   HBRUSH background = CreateSolidBrush(RGB(32, 32, 32));
   FillRect(target, &rc, background);
   DeleteObject(background);
 
-  int client_w = rc.right - rc.left;
-  int client_h = rc.bottom - rc.top;
   if (image_.bgra.empty() || image_.width <= 0 || image_.height <= 0) {
     SetBkMode(target, TRANSPARENT);
     SetTextColor(target, RGB(190, 190, 190));
@@ -140,16 +355,13 @@ void VideoView::paintTo(HDC target, const RECT& rc) {
     return;
   }
 
-  int margin = px(4);
-  double scale =
-      std::min(static_cast<double>(client_w - 2 * margin) / image_.width,
-               static_cast<double>(client_h - 2 * margin) / image_.height);
-  if (scale <= 0.0) return;
-  int draw_w = std::max(1, static_cast<int>(image_.width * scale));
-  int draw_h = std::max(1, static_cast<int>(image_.height * scale));
-  int x = (client_w - draw_w) / 2;
-  int y = (client_h - draw_h) / 2;
-  image_rect_ = {x, y, x + draw_w, y + draw_h};
+  const RECT display = displayRect(rc);
+  image_rect_ = display;
+  if (display.right <= display.left || display.bottom <= display.top) return;
+  const int draw_w = display.right - display.left;
+  const int draw_h = display.bottom - display.top;
+  const int x = display.left;
+  const int y = display.top;
 
   BITMAPINFO info = {};
   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -231,21 +443,206 @@ void VideoView::paintTo(HDC target, const RECT& rc) {
     SelectObject(target, old);
     DeleteObject(pen);
   }
+}
 
-  if (probe_.valid) {
-    wchar_t text[256];
-    swprintf(text, 256, L"X %d  Y %d    Y %d  Cb %d  Cr %d    R %d  G %d  B %d",
-             probe_.x, probe_.y, probe_.y_value, probe_.cb, probe_.cr, probe_.r,
-             probe_.g, probe_.b);
-    SelectObject(target, uiFont());
-    SetBkMode(target, OPAQUE);
-    SetBkColor(target, RGB(0, 0, 0));
-    SetTextColor(target, RGB(255, 255, 0));
-    RECT probe_rc = {image_rect_.left + px(4), image_rect_.bottom - px(22),
-                     image_rect_.right - px(4), image_rect_.bottom};
-    DrawTextW(target, text, -1, &probe_rc,
-              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+void VideoView::paintTo(HDC target, const RECT& paint) {
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  const int width = client.right - client.left;
+  const int height = client.bottom - client.top;
+  if (width <= 0 || height <= 0) return;
+  if (paint.right <= paint.left || paint.bottom <= paint.top) return;
+  if (!ensureBuffer(width, height)) return;
+  if (!buffer_valid_) {
+    renderBase(buffer_dc_, client);
+    buffer_valid_ = true;
   }
+  BitBlt(target, paint.left, paint.top, paint.right - paint.left,
+         paint.bottom - paint.top, buffer_dc_, paint.left, paint.top, SRCCOPY);
+  drawProbeOverlay(target);
+  drawZoomLabel(target, client);
+}
+
+void VideoView::drawZoomLabel(HDC target, const RECT& client) {
+  if (image_.width <= 0 || image_.height <= 0) return;
+  if (client.right - client.left < px(160) ||
+      client.bottom - client.top < px(40))
+    return;
+  const double fit = fitScale(client);
+  const double scale = zoom_scale_ > 0.0 ? zoom_scale_ : fit;
+  if (scale <= 0.0) return;
+  wchar_t text[32];
+  swprintf(text, 32, L"%d%%", static_cast<int>(scale * 100.0 + 0.5));
+  SelectObject(target, uiFont());
+  SetBkMode(target, OPAQUE);
+  SetBkColor(target, RGB(0, 0, 0));
+  SetTextColor(target, RGB(210, 210, 210));
+  RECT rc = {client.right - px(80), client.bottom - px(22),
+             client.right - px(4), client.bottom - px(2)};
+  DrawTextW(target, text, -1, &rc, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+POINT VideoView::probeAnchor(const Probe& probe) const {
+  POINT point = {};
+  if (!probe.valid || image_.width <= 0 || image_.height <= 0) return point;
+  const int draw_w = image_rect_.right - image_rect_.left;
+  const int draw_h = image_rect_.bottom - image_rect_.top;
+  if (draw_w <= 0 || draw_h <= 0) return point;
+  const int x0 = image_rect_.left + probe.x * draw_w / image_.width;
+  const int x1 = image_rect_.left + (probe.x + 1) * draw_w / image_.width;
+  const int y0 = image_rect_.top + probe.y * draw_h / image_.height;
+  const int y1 = image_rect_.top + (probe.y + 1) * draw_h / image_.height;
+  point.x = (x0 + std::max(x0 + 1, x1)) / 2;
+  point.y = (y0 + std::max(y0 + 1, y1)) / 2;
+  return point;
+}
+
+RECT VideoView::magnifierRect(const RECT& client) const {
+  RECT rect = {};
+  if (!magnifier_ || !probe_.valid || image_.bgra.empty()) return rect;
+  const int width = px(144);
+  const int height = px(96);
+  const int margin = px(8);
+  if (client.right - client.left < width + 2 * margin ||
+      client.bottom - client.top < height + 2 * margin)
+    return rect;
+  rect.right = client.right - margin;
+  rect.left = rect.right - width;
+  rect.top = client.top + margin;
+  rect.bottom = rect.top + height;
+  return rect;
+}
+
+void VideoView::drawMagnifier(HDC target, const RECT& client) {
+  const RECT rect = magnifierRect(client);
+  if (rect.right <= rect.left) return;
+  const int patch_w = 24;
+  const int patch_h = 16;
+  const int half_w = patch_w / 2;
+  const int half_h = patch_h / 2;
+  std::vector<uint8_t> patch(static_cast<size_t>(patch_w) * patch_h * 4);
+  const int shift = image_.bit_depth > 8 ? image_.bit_depth - 8 : 0;
+  for (int py = 0; py < patch_h; py++) {
+    const int sy =
+        std::min(std::max(probe_.y - half_h + py, 0), image_.height - 1);
+    for (int px = 0; px < patch_w; px++) {
+      const int sx =
+          std::min(std::max(probe_.x - half_w + px, 0), image_.width - 1);
+      uint8_t v0 = 0, v1 = 0, v2 = 0;
+      if (component_ == 0) {
+        const size_t at = (static_cast<size_t>(sy) * image_.width + sx) * 4;
+        if (at + 3 < image_.bgra.size()) {
+          v0 = image_.bgra[at + 0];
+          v1 = image_.bgra[at + 1];
+          v2 = image_.bgra[at + 2];
+        }
+      } else {
+        const int plane = component_ - 1;
+        const int cx =
+            plane == 0 ? sx : (image_.chroma_format == 3 ? sx : sx / 2);
+        const int cy =
+            plane == 0 ? sy : (image_.chroma_format == 1 ? sy / 2 : sy);
+        int value = samplePlane(plane, cx, cy) >> shift;
+        value = std::min(std::max(value, 0), 255);
+        v0 = v1 = v2 = static_cast<uint8_t>(value);
+      }
+      const size_t at = (static_cast<size_t>(py) * patch_w + px) * 4;
+      patch[at + 0] = v0;
+      patch[at + 1] = v1;
+      patch[at + 2] = v2;
+      patch[at + 3] = 255;
+    }
+  }
+  BITMAPINFO info = {};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = patch_w;
+  info.bmiHeader.biHeight = -patch_h;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  SetStretchBltMode(target, COLORONCOLOR);
+  StretchDIBits(target, rect.left, rect.top, rect.right - rect.left,
+                rect.bottom - rect.top, 0, 0, patch_w, patch_h, patch.data(),
+                &info, DIB_RGB_COLORS, SRCCOPY);
+
+  HPEN border = CreatePen(PS_SOLID, 1, RGB(230, 230, 230));
+  HGDIOBJ old = SelectObject(target, border);
+  HGDIOBJ brush = SelectObject(target, GetStockObject(NULL_BRUSH));
+  Rectangle(target, rect.left - 1, rect.top - 1, rect.right + 1,
+            rect.bottom + 1);
+  SelectObject(target, brush);
+  const int cell_w = (rect.right - rect.left) / patch_w;
+  const int cell_h = (rect.bottom - rect.top) / patch_h;
+  const int mx = rect.left + half_w * cell_w;
+  const int my = rect.top + half_h * cell_h;
+  HPEN marker = CreatePen(PS_SOLID, 1, RGB(255, 255, 0));
+  SelectObject(target, marker);
+  Rectangle(target, mx, my, mx + cell_w + 1, my + cell_h + 1);
+  SelectObject(target, old);
+  DeleteObject(marker);
+  DeleteObject(border);
+
+  wchar_t caption[32];
+  swprintf(caption, 32, L"%dx", cell_w);
+  SelectObject(target, uiFont());
+  SetBkMode(target, OPAQUE);
+  SetBkColor(target, RGB(0, 0, 0));
+  SetTextColor(target, RGB(220, 220, 220));
+  RECT cap = {rect.left + px(4), rect.bottom - px(20), rect.right - px(4),
+              rect.bottom};
+  DrawTextW(target, caption, -1, &cap, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+void VideoView::drawProbeOverlay(HDC target) {
+  if (!probe_.valid || image_.bgra.empty()) return;
+  RECT client;
+  GetClientRect(hwnd_, &client);
+  if (crosshair_) {
+    const POINT anchor = probeAnchor(probe_);
+    SaveDC(target);
+    IntersectClipRect(target, image_rect_.left, image_rect_.top,
+                      image_rect_.right, image_rect_.bottom);
+    HPEN shadow = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+    HPEN light = CreatePen(PS_SOLID, 1, RGB(255, 255, 0));
+    HGDIOBJ old = SelectObject(target, shadow);
+    MoveToEx(target, image_rect_.left, anchor.y + 1, nullptr);
+    LineTo(target, image_rect_.right, anchor.y + 1);
+    MoveToEx(target, anchor.x + 1, image_rect_.top, nullptr);
+    LineTo(target, anchor.x + 1, image_rect_.bottom);
+    SelectObject(target, light);
+    MoveToEx(target, image_rect_.left, anchor.y, nullptr);
+    LineTo(target, image_rect_.right, anchor.y);
+    MoveToEx(target, anchor.x, image_rect_.top, nullptr);
+    LineTo(target, anchor.x, image_rect_.bottom);
+    const int draw_w = image_rect_.right - image_rect_.left;
+    const int draw_h = image_rect_.bottom - image_rect_.top;
+    int x0 = image_rect_.left + probe_.x * draw_w / image_.width;
+    int x1 = image_rect_.left + (probe_.x + 1) * draw_w / image_.width;
+    int y0 = image_rect_.top + probe_.y * draw_h / image_.height;
+    int y1 = image_rect_.top + (probe_.y + 1) * draw_h / image_.height;
+    x1 = std::max(x1, x0 + 1);
+    y1 = std::max(y1, y0 + 1);
+    HGDIOBJ brush = SelectObject(target, GetStockObject(NULL_BRUSH));
+    Rectangle(target, x0, y0, x1 + 1, y1 + 1);
+    SelectObject(target, brush);
+    SelectObject(target, old);
+    DeleteObject(shadow);
+    DeleteObject(light);
+    RestoreDC(target, -1);
+  }
+  drawMagnifier(target, client);
+  const RECT probe = probeRect();
+  if (probe.right <= probe.left) return;
+  wchar_t text[256];
+  swprintf(text, 256, L"X %d  Y %d    Y %d  Cb %d  Cr %d    R %d  G %d  B %d",
+           probe_.x, probe_.y, probe_.y_value, probe_.cb, probe_.cr, probe_.r,
+           probe_.g, probe_.b);
+  SelectObject(target, uiFont());
+  SetBkMode(target, OPAQUE);
+  SetBkColor(target, RGB(0, 0, 0));
+  SetTextColor(target, RGB(255, 255, 0));
+  RECT text_rc = probe;
+  DrawTextW(target, text, -1, &text_rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 LRESULT VideoView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -253,9 +650,7 @@ LRESULT VideoView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd, &ps);
-      RECT rc;
-      GetClientRect(hwnd, &rc);
-      paintTo(dc, rc);
+      paintTo(dc, ps.rcPaint);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -267,7 +662,7 @@ LRESULT VideoView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_ERASEBKGND:
       return 1;
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
       if (!tracking_) {
         TRACKMOUSEEVENT tme = {};
         tme.cbSize = sizeof(tme);
@@ -276,18 +671,160 @@ LRESULT VideoView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         TrackMouseEvent(&tme);
         tracking_ = true;
       }
-      if (updateProbe(static_cast<short>(LOWORD(lparam)),
-                      static_cast<short>(HIWORD(lparam))))
+      const int mx = static_cast<short>(LOWORD(lparam));
+      const int my = static_cast<short>(HIWORD(lparam));
+      last_mouse_x_ = mx;
+      last_mouse_y_ = my;
+      RECT client;
+      GetClientRect(hwnd, &client);
+      if (dragging_) {
+        pan_x_ += mx - drag_x_;
+        pan_y_ += my - drag_y_;
+        drag_x_ = mx;
+        drag_y_ = my;
+        clampPan(client);
+        buffer_valid_ = false;
+        updateProbe(mx, my);
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      const Probe before = probe_;
+      const POINT before_anchor = probeAnchor(before);
+      const RECT before_loupe = magnifierRect(client);
+      updateProbe(mx, my);
+      const POINT after_anchor = probeAnchor(probe_);
+      const RECT after_loupe = magnifierRect(client);
+      const bool same =
+          before.valid == probe_.valid &&
+          (!probe_.valid ||
+           (before.x == probe_.x && before.y == probe_.y &&
+            before.y_value == probe_.y_value && before.cb == probe_.cb &&
+            before.cr == probe_.cr && before.r == probe_.r &&
+            before.g == probe_.g && before.b == probe_.b));
+      if (!same) {
+        if (crosshair_) {
+          auto invalidate_bands = [&](const POINT& point) {
+            RECT horizontal = {image_rect_.left, point.y - px(2),
+                               image_rect_.right, point.y + px(3)};
+            RECT vertical = {point.x - px(2), image_rect_.top, point.x + px(3),
+                             image_rect_.bottom};
+            if (horizontal.right > horizontal.left &&
+                horizontal.bottom > horizontal.top)
+              InvalidateRect(hwnd, &horizontal, FALSE);
+            if (vertical.right > vertical.left &&
+                vertical.bottom > vertical.top)
+              InvalidateRect(hwnd, &vertical, FALSE);
+          };
+          if (before.valid) invalidate_bands(before_anchor);
+          if (probe_.valid) invalidate_bands(after_anchor);
+        }
+        RECT strip = probeRect();
+        if (strip.right > strip.left) InvalidateRect(hwnd, &strip, FALSE);
+        if (before_loupe.right > before_loupe.left)
+          InvalidateRect(hwnd, &before_loupe, FALSE);
+        if (after_loupe.right > after_loupe.left &&
+            !EqualRect(&before_loupe, &after_loupe))
+          InvalidateRect(hwnd, &after_loupe, FALSE);
+      }
       return 0;
-    case WM_MOUSELEAVE:
+    }
+    case WM_MOUSELEAVE: {
       tracking_ = false;
+      RECT client;
+      GetClientRect(hwnd, &client);
+      const Probe old = probe_;
+      const POINT anchor = probeAnchor(old);
+      const RECT loupe = magnifierRect(client);
+      const RECT strip = probeRect();
       probe_ = Probe();
+      last_mouse_x_ = -1;
+      last_mouse_y_ = -1;
+      if (old.valid && crosshair_) {
+        RECT horizontal = {image_rect_.left, anchor.y - px(2),
+                           image_rect_.right, anchor.y + px(3)};
+        RECT vertical = {anchor.x - px(2), image_rect_.top, anchor.x + px(3),
+                         image_rect_.bottom};
+        if (horizontal.right > horizontal.left)
+          InvalidateRect(hwnd, &horizontal, FALSE);
+        if (vertical.bottom > vertical.top)
+          InvalidateRect(hwnd, &vertical, FALSE);
+      }
+      if (strip.right > strip.left) InvalidateRect(hwnd, &strip, FALSE);
+      if (loupe.right > loupe.left) InvalidateRect(hwnd, &loupe, FALSE);
+      return 0;
+    }
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      if (!image_.bgra.empty() && zoom_scale_ > 0.0) {
+        dragging_ = true;
+        drag_x_ = static_cast<short>(LOWORD(lparam));
+        drag_y_ = static_cast<short>(HIWORD(lparam));
+        SetCapture(hwnd);
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (dragging_) {
+        dragging_ = false;
+        ReleaseCapture();
+        refreshProbe();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONDBLCLK:
+      PostMessageW(GetParent(hwnd), WM_APP_VIDEO_TOGGLE_FULLSCREEN, 0, 0);
+      return 0;
+    case WM_CAPTURECHANGED:
+      dragging_ = false;
+      return 0;
+    case WM_MOUSEWHEEL: {
+      POINTS screen = MAKEPOINTS(lparam);
+      POINT point = {screen.x, screen.y};
+      ScreenToClient(hwnd, &point);
+      const int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
+      if (notches != 0) zoomAt(std::pow(1.25, notches), point.x, point.y);
+      return 0;
+    }
+    case WM_KEYDOWN:
+      if (wparam == VK_ESCAPE) {
+        PostMessageW(GetParent(hwnd), WM_APP_VIDEO_ESCAPE, 0, 0);
+        return 0;
+      }
+      if (wparam == VK_ADD || wparam == VK_OEM_PLUS) {
+        zoomIn();
+        return 0;
+      }
+      if (wparam == VK_SUBTRACT || wparam == VK_OEM_MINUS) {
+        zoomOut();
+        return 0;
+      }
+      if (wparam == '0') {
+        zoomFit();
+        return 0;
+      }
+      if (wparam == '1') {
+        zoomActual();
+        return 0;
+      }
+      break;
+    case WM_SETCURSOR:
+      if (LOWORD(lparam) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, dragging_ ? IDC_SIZEALL : IDC_ARROW));
+        return TRUE;
+      }
+      break;
+    case WM_SIZE: {
+      RECT client;
+      GetClientRect(hwnd, &client);
+      clampPan(client);
+      buffer_valid_ = false;
+      refreshProbe();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
-    case WM_SIZE:
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return 0;
+    }
+    case WM_NCDESTROY:
+      releaseBuffer();
+      break;
     default:
       break;
   }

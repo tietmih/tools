@@ -1,7 +1,9 @@
 #include "ui/chart_view.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 
 #include "ui/frame_list.h"
@@ -27,7 +29,7 @@ void ChartView::create(HWND parent, HINSTANCE inst, int id) {
   parent_ = parent;
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
-  wc.style = CS_HREDRAW | CS_VREDRAW;
+  wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
   wc.lpfnWndProc = &ChartView::wndProc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -56,11 +58,109 @@ LRESULT CALLBACK ChartView::wndProc(HWND hwnd, UINT msg, WPARAM wparam,
 void ChartView::setStream(const Stream* stream) {
   stream_ = stream;
   selected_ = -1;
+  view_first_ = 0;
+  view_span_ = 0;
+  hover_frame_ = -1;
+  dragging_ = false;
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ChartView::setSelected(int frame_index) {
   selected_ = frame_index;
+  ensureSelectedVisible();
+  if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ChartView::resetZoom() {
+  view_first_ = 0;
+  view_span_ = 0;
+  hover_frame_ = -1;
+  if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+int ChartView::viewFirst() const {
+  if (!stream_ || stream_->frames().empty()) return 0;
+  const int count = static_cast<int>(stream_->frames().size());
+  if (view_span_ <= 0) return 0;
+  return std::min(std::max(view_first_, 0), count - 1);
+}
+
+int ChartView::viewSpan() const {
+  const int count = stream_ ? static_cast<int>(stream_->frames().size()) : 0;
+  if (count <= 0 || view_span_ <= 0) return count;
+  return std::min(view_span_, count - viewFirst());
+}
+
+void ChartView::setView(int first, int span) {
+  const int count = stream_ ? static_cast<int>(stream_->frames().size()) : 0;
+  if (count <= 0 || span <= 0 || span >= count) {
+    view_first_ = 0;
+    view_span_ = 0;
+    return;
+  }
+  span = std::max(span, std::min(count, 8));
+  span = std::min(span, count);
+  first = std::min(std::max(first, 0), count - span);
+  view_first_ = first;
+  view_span_ = span;
+}
+
+int ChartView::frameAtX(int x, int left, int width) const {
+  if (!stream_ || stream_->frames().empty() || width <= 0) return -1;
+  const int rel = std::min(std::max(x - left, 0), width - 1);
+  const int span = viewSpan();
+  int frame = viewFirst() +
+              static_cast<int>(static_cast<long long>(rel) * span / width);
+  const int count = static_cast<int>(stream_->frames().size());
+  return std::min(std::max(frame, 0), count - 1);
+}
+
+int ChartView::xForFrame(int frame, int left, int width) const {
+  if (width <= 0) return left;
+  const int span = viewSpan();
+  if (span <= 0) return left;
+  const int rel = static_cast<int>(static_cast<long long>(frame - viewFirst()) *
+                                   width / span);
+  return left + std::min(std::max(rel, 0), width - 1);
+}
+
+void ChartView::ensureSelectedVisible() {
+  if (!stream_ || stream_->frames().empty() || selected_ < 0 || view_span_ <= 0)
+    return;
+  const int first = viewFirst();
+  const int span = viewSpan();
+  if (selected_ < first) {
+    setView(selected_ - span / 4, span);
+  } else if (selected_ >= first + span) {
+    setView(selected_ - span * 3 / 4, span);
+  }
+}
+
+void ChartView::zoomAt(int x, int notches, const RECT& rc) {
+  if (!stream_ || stream_->frames().empty() || notches == 0) return;
+  const int count = static_cast<int>(stream_->frames().size());
+  const Plot plot = {px(10), rc.right - px(10), px(34), rc.bottom - px(22)};
+  const int width = plot.right - plot.left;
+  if (width <= 0) return;
+  const int old_span = viewSpan();
+  const double factor = std::pow(1.25, notches);
+  int new_span = static_cast<int>(std::lround(old_span / factor));
+  new_span = std::max(new_span, std::min(count, 8));
+  new_span = std::min(new_span, count);
+  if (new_span >= count) {
+    view_first_ = 0;
+    view_span_ = 0;
+  } else {
+    const int anchor_x = std::min(std::max(x - plot.left, 0), width - 1);
+    const double fraction = static_cast<double>(anchor_x) / width;
+    const double anchor_frame = viewFirst() + fraction * old_span;
+    const int new_first =
+        static_cast<int>(std::lround(anchor_frame - fraction * new_span));
+    setView(new_first, new_span);
+  }
+  hover_frame_ = frameAtX(x, plot.left, width);
+  hover_x_ = x;
+  hover_y_ = plot.bottom;
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -84,18 +184,19 @@ void ChartView::invalidate() {
 }
 
 void ChartView::onClick(HWND hwnd, int x, int y) {
-  (void)y;
   if (!stream_ || stream_->frames().empty()) return;
   RECT rc;
   GetClientRect(hwnd, &rc);
   Plot plot = {px(10), rc.right - px(10), px(30), rc.bottom - px(22)};
-  int width = plot.right - plot.left;
+  const int width = plot.right - plot.left;
   if (width <= 0 || x < plot.left || x >= plot.right) return;
-  size_t count = stream_->frames().size();
-  size_t index =
-      static_cast<size_t>(x - plot.left) * count / static_cast<size_t>(width);
-  if (index >= count) index = count - 1;
-  SendMessageW(parent_, WM_APP_FRAME_FROM_CHART, static_cast<WPARAM>(index), 0);
+  const int frame = frameAtX(x, plot.left, width);
+  if (frame < 0) return;
+  hover_frame_ = frame;
+  hover_x_ = x;
+  hover_y_ = y;
+  InvalidateRect(hwnd, nullptr, FALSE);
+  SendMessageW(parent_, WM_APP_FRAME_FROM_CHART, static_cast<WPARAM>(frame), 0);
 }
 
 void ChartView::paintTo(HDC target, const RECT& rc) {
@@ -136,16 +237,22 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   Plot plot = {px(10), rc.right - px(10), px(34), rc.bottom - px(22)};
   if (mode_ == ChartMode::Bits) {
     paintBits(dc, rc);
+    drawHoverOverlay(dc, rc);
+    drawTooltip(dc, rc);
     finish();
     return;
   }
   if (mode_ == ChartMode::Cpb) {
     paintCpb(dc, rc);
+    drawHoverOverlay(dc, rc);
+    drawTooltip(dc, rc);
     finish();
     return;
   }
   if (mode_ == ChartMode::Quality) {
     paintQuality(dc, rc);
+    drawHoverOverlay(dc, rc);
+    drawTooltip(dc, rc);
     finish();
     return;
   }
@@ -157,8 +264,11 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   }
 
   size_t count = frames.size();
+  const int visible_first = viewFirst();
+  const int visible_span = viewSpan();
   size_t max_size = 1;
-  for (const auto& f : frames) max_size = std::max(max_size, f.byte_size);
+  for (int i = visible_first; i < visible_first + visible_span; i++)
+    max_size = std::max(max_size, frames[static_cast<size_t>(i)].byte_size);
 
   // Grid.
   HPEN grid_pen = CreatePen(PS_SOLID, 1, RGB(228, 228, 228));
@@ -199,13 +309,17 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   const int strip_top = px(18);
   const int strip_h = px(10);
 
+  const size_t visible_limit =
+      static_cast<size_t>(visible_first + visible_span);
   for (int x = plot.left; x < plot.right; x++) {
-    size_t first =
-        static_cast<size_t>(x - plot.left) * count / static_cast<size_t>(width);
-    size_t last = static_cast<size_t>(x - plot.left + 1) * count /
-                  static_cast<size_t>(width);
+    size_t first = static_cast<size_t>(visible_first) +
+                   static_cast<size_t>(x - plot.left) * visible_span / width;
+    size_t last = static_cast<size_t>(visible_first) +
+                  static_cast<size_t>(x - plot.left + 1) * visible_span / width;
     if (last <= first) last = first + 1;
+    if (last > visible_limit) last = visible_limit;
     if (last > count) last = count;
+    if (first >= count) first = count - 1;
 
     // Aggregate very wide ranges so painting stays linear in pixels.
     size_t step = std::max<size_t>(1, (last - first) / 64);
@@ -227,9 +341,8 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   for (auto& brush : brushes) DeleteObject(brush);
 
   // Selected frame marker.
-  if (selected_ >= 0 && selected_ < static_cast<int>(count)) {
-    int x = plot.left + static_cast<int>(static_cast<double>(selected_) *
-                                         width / static_cast<double>(count));
+  if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
+    int x = xForFrame(selected_, plot.left, width);
     HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
     HGDIOBJ old = SelectObject(dc, marker);
     MoveToEx(dc, x, strip_top, nullptr);
@@ -246,7 +359,14 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
       std::to_wstring(max_size) + tr(L" B", L" 字节");
   TextOutW(dc, plot.left, px(2), left_label.c_str(),
            static_cast<int>(left_label.size()));
-  std::wstring count_label = std::to_wstring(count) + tr(L" frames", L" 帧");
+  std::wstring count_label;
+  if (visible_span < static_cast<int>(count)) {
+    count_label = std::to_wstring(visible_first) + L"–" +
+                  std::to_wstring(visible_first + visible_span - 1) + L" / " +
+                  std::to_wstring(count);
+  } else {
+    count_label = std::to_wstring(count) + tr(L" frames", L" 帧");
+  }
   SIZE sz = {};
   GetTextExtentPoint32W(dc, count_label.c_str(),
                         static_cast<int>(count_label.size()), &sz);
@@ -261,6 +381,8 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
              static_cast<int>(wcslen(fps_label)));
   }
 
+  drawHoverOverlay(dc, rc);
+  drawTooltip(dc, rc);
   finish();
 }
 
@@ -273,19 +395,26 @@ void ChartView::paintBits(HDC dc, const RECT& rc) {
   int height = plot.bottom - plot.top;
   if (width <= 4 || height <= 4) return;
   const auto& frames = stream_->frames();
+  const int visible_first = viewFirst();
+  const int visible_span = viewSpan();
+  const size_t visible_limit =
+      static_cast<size_t>(visible_first + visible_span);
   uint64_t max_total = 1;
-  for (const auto& f : frames) max_total = std::max(max_total, f.bits.total);
+  for (int i = visible_first; i < visible_first + visible_span; i++)
+    max_total = std::max(max_total, frames[static_cast<size_t>(i)].bits.total);
   const size_t count = frames.size();
   const COLORREF colors[6] = {RGB(110, 150, 210), RGB(210, 130, 60),
                               RGB(90, 170, 110),  RGB(150, 100, 190),
                               RGB(150, 150, 150), RGB(200, 80, 80)};
   for (int x = plot.left; x < plot.right; x++) {
-    size_t first =
-        static_cast<size_t>(x - plot.left) * count / static_cast<size_t>(width);
-    size_t last = static_cast<size_t>(x - plot.left + 1) * count /
-                  static_cast<size_t>(width);
+    size_t first = static_cast<size_t>(visible_first) +
+                   static_cast<size_t>(x - plot.left) * visible_span / width;
+    size_t last = static_cast<size_t>(visible_first) +
+                  static_cast<size_t>(x - plot.left + 1) * visible_span / width;
     if (last <= first) last = first + 1;
+    if (last > visible_limit) last = visible_limit;
     if (last > count) last = count;
+    if (first >= count) first = count - 1;
     uint64_t values[6] = {};
     for (size_t i = first; i < last; i++) {
       values[0] += frames[i].bits.parameter_sets;
@@ -358,18 +487,25 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
   DeleteObject(grid_pen);
 
   const size_t count = samples.size();
+  const int total = static_cast<int>(count);
+  const int visible_first = std::min(viewFirst(), total - 1);
+  const int visible_span = std::min(viewSpan(), total - visible_first);
+  const size_t visible_limit =
+      static_cast<size_t>(visible_first + visible_span);
   HBRUSH bar_brush = CreateSolidBrush(RGB(52, 108, 200));
   HBRUSH ssim_brush = CreateSolidBrush(RGB(90, 170, 110));
   HPEN ssim_pen = CreatePen(PS_SOLID, 1, RGB(46, 148, 88));
   HGDIOBJ old = SelectObject(dc, ssim_pen);
   bool started = false;
   for (int x = plot.left; x < plot.right; x++) {
-    size_t first =
-        static_cast<size_t>(x - plot.left) * count / static_cast<size_t>(width);
-    size_t last = static_cast<size_t>(x - plot.left + 1) * count /
-                  static_cast<size_t>(width);
+    size_t first = static_cast<size_t>(visible_first) +
+                   static_cast<size_t>(x - plot.left) * visible_span / width;
+    size_t last = static_cast<size_t>(visible_first) +
+                  static_cast<size_t>(x - plot.left + 1) * visible_span / width;
     if (last <= first) last = first + 1;
+    if (last > visible_limit) last = visible_limit;
     if (last > count) last = count;
+    if (first >= count) first = count - 1;
     if (!samples[first].valid) continue;
     const double psnr = samples[first].psnr_avg;
     const double clamped = std::max(kFloor, std::min(kCeiling, psnr));
@@ -394,9 +530,8 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
   DeleteObject(bar_brush);
   DeleteObject(ssim_brush);
 
-  if (selected_ >= 0 && selected_ < static_cast<int>(count)) {
-    int x = plot.left + static_cast<int>(static_cast<double>(selected_) *
-                                         width / static_cast<double>(count));
+  if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
+    int x = xForFrame(selected_, plot.left, width);
     HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
     HGDIOBJ previous = SelectObject(dc, marker);
     MoveToEx(dc, x, plot.top, nullptr);
@@ -456,13 +591,20 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
   HBRUSH bar_brush = CreateSolidBrush(RGB(52, 108, 200));
   HBRUSH under_brush = CreateSolidBrush(RGB(196, 48, 48));
   const size_t count = model.samples.size();
+  const int total = static_cast<int>(count);
+  const int visible_first = std::min(viewFirst(), total - 1);
+  const int visible_span = std::min(viewSpan(), total - visible_first);
+  const size_t visible_limit =
+      static_cast<size_t>(visible_first + visible_span);
   for (int x = plot.left; x < plot.right; x++) {
-    size_t first =
-        static_cast<size_t>(x - plot.left) * count / static_cast<size_t>(width);
-    size_t last = static_cast<size_t>(x - plot.left + 1) * count /
-                  static_cast<size_t>(width);
+    size_t first = static_cast<size_t>(visible_first) +
+                   static_cast<size_t>(x - plot.left) * visible_span / width;
+    size_t last = static_cast<size_t>(visible_first) +
+                  static_cast<size_t>(x - plot.left + 1) * visible_span / width;
     if (last <= first) last = first + 1;
+    if (last > visible_limit) last = visible_limit;
     if (last > count) last = count;
+    if (first >= count) first = count - 1;
     double ratio = model.samples[first].occupancy_ratio;
     bool underflow = model.samples[first].underflow;
     bool overflow = model.samples[first].overflow;
@@ -488,9 +630,8 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
   DeleteObject(bar_brush);
   DeleteObject(under_brush);
 
-  if (selected_ >= 0 && selected_ < static_cast<int>(count)) {
-    int x = plot.left + static_cast<int>(static_cast<double>(selected_) *
-                                         width / static_cast<double>(count));
+  if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
+    int x = xForFrame(selected_, plot.left, width);
     HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
     HGDIOBJ old = SelectObject(dc, marker);
     MoveToEx(dc, x, plot.top, nullptr);
@@ -522,6 +663,138 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
            static_cast<int>(footer.size()));
 }
 
+std::vector<std::wstring> ChartView::tooltipLines(int frame) const {
+  std::vector<std::wstring> lines;
+  if (!stream_ || frame < 0 ||
+      frame >= static_cast<int>(stream_->frames().size()))
+    return lines;
+  const FrameInfo& f = stream_->frames()[static_cast<size_t>(frame)];
+  wchar_t text[256];
+  const std::wstring type = wide(stream_->frameTypeName(f));
+  swprintf(text, 256, tr(L"Frame %d  %s  POC %d", L"帧 %d  %s  POC %d"), frame,
+           type.c_str(), f.poc);
+  lines.emplace_back(text);
+  if (f.idr)
+    lines.emplace_back(L"IDR");
+  else if (f.irap)
+    lines.emplace_back(L"IRAP");
+  if (mode_ == ChartMode::FrameSize) {
+    swprintf(text, 256, tr(L"size %llu B   QP %d", L"大小 %llu B   QP %d"),
+             static_cast<unsigned long long>(f.byte_size), f.qp);
+    lines.emplace_back(text);
+  } else if (mode_ == ChartMode::Bits) {
+    swprintf(text, 256, tr(L"total %llu bits", L"总计 %llu bit"),
+             static_cast<unsigned long long>(f.bits.total));
+    lines.emplace_back(text);
+    swprintf(text, 256, L"PS %llu  SEI %llu  hdr %llu",
+             static_cast<unsigned long long>(f.bits.parameter_sets),
+             static_cast<unsigned long long>(f.bits.sei),
+             static_cast<unsigned long long>(f.bits.slice_headers));
+    lines.emplace_back(text);
+    swprintf(text, 256, L"payload %llu  filler %llu  other %llu",
+             static_cast<unsigned long long>(f.bits.slice_payload),
+             static_cast<unsigned long long>(f.bits.filler),
+             static_cast<unsigned long long>(f.bits.other));
+    lines.emplace_back(text);
+  } else if (mode_ == ChartMode::Cpb) {
+    const CpbModelResult& model = stream_->cpbModel();
+    if (model.valid && frame < static_cast<int>(model.samples.size())) {
+      const CpbSample& sample = model.samples[static_cast<size_t>(frame)];
+      swprintf(text, 256, L"CPB %.1f%%", sample.occupancy_ratio * 100.0);
+      lines.emplace_back(text);
+      std::wstring flags;
+      if (sample.underflow) flags += tr(L"underflow", L"下溢");
+      if (sample.overflow)
+        flags += flags.empty() ? tr(L"overflow", L"溢出")
+                               : tr(L" overflow", L" 溢出");
+      if (!flags.empty()) lines.emplace_back(flags);
+    }
+  } else if (mode_ == ChartMode::Quality) {
+    if (quality_ && frame < static_cast<int>(quality_->size()) &&
+        (*quality_)[static_cast<size_t>(frame)].valid) {
+      const QualitySample& sample = (*quality_)[static_cast<size_t>(frame)];
+      swprintf(text, 256, L"PSNR %.2f dB   SSIM %.6f", sample.psnr_avg,
+               sample.ssim);
+      lines.emplace_back(text);
+      swprintf(text, 256, L"MSE %.2f   MSAD %.2f", sample.mse_avg,
+               sample.msad_avg);
+      lines.emplace_back(text);
+    }
+  }
+  if (f.has_timing && f.time_sec >= 0.0) {
+    swprintf(text, 256, tr(L"time %.3f s", L"时间 %.3f s"), f.time_sec);
+    lines.emplace_back(text);
+  } else if (stream_->fps() > 0.0) {
+    swprintf(text, 256, tr(L"time %.3f s", L"时间 %.3f s"),
+             frame / stream_->fps());
+    lines.emplace_back(text);
+  }
+  return lines;
+}
+
+void ChartView::drawHoverOverlay(HDC dc, const RECT& rc) {
+  if (!stream_ || hover_frame_ < 0 || stream_->frames().empty()) return;
+  const Plot plot = {px(10), rc.right - px(10), px(34), rc.bottom - px(22)};
+  const int width = plot.right - plot.left;
+  if (width <= 0) return;
+  const int x = xForFrame(hover_frame_, plot.left, width);
+  HPEN pen = CreatePen(PS_DOT, 1, RGB(70, 70, 70));
+  HGDIOBJ old = SelectObject(dc, pen);
+  MoveToEx(dc, x, px(18), nullptr);
+  LineTo(dc, x, plot.bottom);
+  SelectObject(dc, old);
+  DeleteObject(pen);
+}
+
+void ChartView::drawTooltip(HDC dc, const RECT& rc) {
+  const std::vector<std::wstring> lines = tooltipLines(hover_frame_);
+  if (lines.empty()) return;
+  SelectObject(dc, uiFont());
+  TEXTMETRICW metrics = {};
+  GetTextMetricsW(dc, &metrics);
+  const int pad = px(6);
+  int text_w = 0;
+  for (const std::wstring& line : lines) {
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, line.c_str(), static_cast<int>(line.size()),
+                          &size);
+    text_w = std::max(text_w, static_cast<int>(size.cx));
+  }
+  const int line_h = metrics.tmHeight + px(2);
+  const int client_w = static_cast<int>(rc.right - rc.left);
+  const int client_h = static_cast<int>(rc.bottom - rc.top);
+  const int box_w = std::min(text_w + 2 * pad, client_w - 2 * px(4));
+  const int box_h = static_cast<int>(lines.size()) * line_h + 2 * pad;
+  int x = hover_x_ + px(12);
+  int y = hover_y_ + px(12);
+  if (x + box_w > rc.right - px(4)) x = hover_x_ - box_w - px(12);
+  if (y + box_h > rc.bottom - px(4)) y = hover_y_ - box_h - px(12);
+  x = std::max(static_cast<int>(rc.left) + px(4),
+               std::min(x, static_cast<int>(rc.right) - box_w - px(4)));
+  y = std::max(static_cast<int>(rc.top) + px(4),
+               std::min(y, static_cast<int>(rc.bottom) - box_h - px(4)));
+  RECT box = {x, y, x + box_w, y + box_h};
+  HBRUSH fill = CreateSolidBrush(RGB(255, 255, 230));
+  FillRect(dc, &box, fill);
+  DeleteObject(fill);
+  HPEN border = CreatePen(PS_SOLID, 1, RGB(110, 110, 110));
+  HGDIOBJ old = SelectObject(dc, border);
+  HGDIOBJ brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+  Rectangle(dc, box.left, box.top, box.right, box.bottom);
+  SelectObject(dc, brush);
+  SelectObject(dc, old);
+  DeleteObject(border);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(30, 30, 30));
+  int line_y = box.top + pad;
+  for (const std::wstring& line : lines) {
+    RECT line_rc = {box.left + pad, line_y, box.right - pad, line_y + line_h};
+    DrawTextW(dc, line.c_str(), -1, &line_rc,
+              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    line_y += line_h;
+  }
+}
+
 LRESULT ChartView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   switch (msg) {
     case WM_PAINT: {
@@ -541,11 +814,100 @@ LRESULT ChartView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_ERASEBKGND:
       return 1;
-    case WM_LBUTTONDOWN:
-      onClick(hwnd, static_cast<short>(LOWORD(lparam)),
-              static_cast<short>(HIWORD(lparam)));
+    case WM_MOUSEMOVE: {
+      if (!tracking_) {
+        TRACKMOUSEEVENT tme = {};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+        tracking_ = true;
+      }
+      const int x = static_cast<short>(LOWORD(lparam));
+      const int y = static_cast<short>(HIWORD(lparam));
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      const Plot plot = {px(10), rc.right - px(10), px(34), rc.bottom - px(22)};
+      const int width = plot.right - plot.left;
+      if (width <= 0) return 0;
+      if ((wparam & MK_LBUTTON) && view_span_ > 0 &&
+          std::abs(x - drag_start_x_) >= px(3))
+        dragging_ = true;
+      if (dragging_) {
+        const int first =
+            drag_view_first_ -
+            static_cast<int>(static_cast<long long>(x - drag_start_x_) *
+                             drag_view_span_ / width);
+        setView(first, drag_view_span_);
+        hover_frame_ = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (x < plot.left || x >= plot.right) {
+        if (hover_frame_ >= 0) {
+          hover_frame_ = -1;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      const int frame = frameAtX(x, plot.left, width);
+      const bool changed = frame != hover_frame_ ||
+                           std::abs(x - hover_x_) > px(3) ||
+                           std::abs(y - hover_y_) > px(3);
+      hover_frame_ = frame;
+      hover_x_ = x;
+      hover_y_ = y;
+      if (changed) InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
+    }
+    case WM_MOUSELEAVE:
+      tracking_ = false;
+      if (hover_frame_ >= 0) {
+        hover_frame_ = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      drag_start_x_ = static_cast<short>(LOWORD(lparam));
+      drag_view_first_ = viewFirst();
+      drag_view_span_ = viewSpan();
+      dragging_ = false;
+      SetCapture(hwnd);
+      return 0;
+    case WM_LBUTTONUP: {
+      const bool was_dragging = dragging_;
+      dragging_ = false;
+      if (GetCapture() == hwnd) ReleaseCapture();
+      if (!was_dragging)
+        onClick(hwnd, static_cast<short>(LOWORD(lparam)),
+                static_cast<short>(HIWORD(lparam)));
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      dragging_ = false;
+      return 0;
+    case WM_LBUTTONDBLCLK:
+      resetZoom();
+      return 0;
+    case WM_MOUSEWHEEL: {
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      POINTS screen = MAKEPOINTS(lparam);
+      POINT point = {screen.x, screen.y};
+      ScreenToClient(hwnd, &point);
+      const int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
+      if (notches != 0) zoomAt(point.x, notches, rc);
+      return 0;
+    }
+    case WM_SETCURSOR:
+      if (LOWORD(lparam) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, dragging_ ? IDC_SIZEWE : IDC_ARROW));
+        return TRUE;
+      }
+      break;
     case WM_SIZE:
+      setView(view_first_, view_span_);
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     default:

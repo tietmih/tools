@@ -96,6 +96,16 @@ void FrameList::refresh() {
 }
 
 void FrameList::select(int index, bool ensure_visible) {
+  applySelection(index, ensure_visible);
+}
+
+void FrameList::selectQuiet(int index, bool ensure_visible) {
+  suppress_notify_ = true;
+  applySelection(index, ensure_visible);
+  suppress_notify_ = false;
+}
+
+void FrameList::applySelection(int index, bool ensure_visible) {
   if (!stream_) return;
   int count = static_cast<int>(stream_->frames().size());
   if (index < 0 || index >= count) return;
@@ -196,7 +206,7 @@ LRESULT FrameList::handleNotify(NMHDR* hdr) {
       bool was = (nv->uOldState & LVIS_SELECTED) != 0;
       bool now = (nv->uNewState & LVIS_SELECTED) != 0;
       if (now && !was) {
-        if (nv->iItem != last_selected_) {
+        if (!suppress_notify_ && nv->iItem != last_selected_) {
           last_selected_ = nv->iItem;
           SendMessageW(parent_, WM_APP_FRAME_CHANGED,
                        static_cast<WPARAM>(nv->iItem), 0);

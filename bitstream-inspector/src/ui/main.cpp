@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +40,10 @@
 using namespace bs;
 using namespace ui;
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace {
 
 enum : int {
@@ -46,6 +53,7 @@ enum : int {
   IDC_INFO = 1004,
   IDC_BTN_PREV_KEY = 1005,
   IDC_BTN_NEXT_KEY = 1006,
+  IDC_BTN_PLAY = 1007,
   IDC_FRAME_LIST = 1010,
   IDC_SYNTAX_TREE = 1011,
   IDC_HEX_VIEW = 1012,
@@ -54,6 +62,7 @@ enum : int {
   IDC_VIDEO_VIEW = 1015,
   IDC_THUMBNAILS = 1016,
   IDC_REFS_VIEW = 1017,
+  IDC_TIMELINE = 1018,
 
   IDM_FILE_OPEN = 2001,
   IDM_FILE_EXIT = 2002,
@@ -90,6 +99,22 @@ enum : int {
   IDM_VIEW_COMP_Y = 2126,
   IDM_VIEW_COMP_CB = 2127,
   IDM_VIEW_COMP_CR = 2128,
+  IDM_VIEW_PLAY = 2134,
+  IDM_VIEW_SPEED_025 = 2140,
+  IDM_VIEW_SPEED_050 = 2141,
+  IDM_VIEW_SPEED_100 = 2142,
+  IDM_VIEW_SPEED_150 = 2143,
+  IDM_VIEW_SPEED_200 = 2144,
+  IDM_VIEW_SPEED_400 = 2145,
+  IDM_VIEW_LOOP = 2146,
+  IDM_VIEW_ZOOM_IN = 2150,
+  IDM_VIEW_ZOOM_OUT = 2151,
+  IDM_VIEW_ZOOM_FIT = 2152,
+  IDM_VIEW_ZOOM_ACTUAL = 2153,
+  IDM_VIEW_CROSSHAIR = 2154,
+  IDM_VIEW_MAGNIFIER = 2155,
+  IDM_VIEW_FULLSCREEN = 2156,
+  IDM_VIEW_CHART_RESET_ZOOM = 2157,
   IDM_VIEW_MATRIX_AUTO = 2108,
   IDM_VIEW_MATRIX_601 = 2109,
   IDM_VIEW_MATRIX_709 = 2110,
@@ -132,10 +157,12 @@ struct App {
   HWND btn_open = nullptr;
   HWND btn_prev = nullptr;
   HWND btn_next = nullptr;
+  HWND btn_play = nullptr;
   HWND btn_prev_key = nullptr;
   HWND btn_next_key = nullptr;
   HWND info = nullptr;
   HWND status = nullptr;
+  HWND timeline = nullptr;
   FrameList frame_list;
   SyntaxTree syntax_tree;
   HexView hex_view;
@@ -155,6 +182,7 @@ struct App {
   int video_request = -1;
   int video_request_gen = 0;
   std::atomic<int> video_generation{0};
+  std::atomic<int> preview_epoch{0};
   // Background thumbnail worker.
   HANDLE thumb_thread = nullptr;
   HANDLE thumb_event = nullptr;
@@ -162,7 +190,7 @@ struct App {
   CRITICAL_SECTION thumb_lock = {};
   bool thumb_lock_ready = false;
   std::deque<std::pair<int, int>> thumb_queue;  // frame, generation
-  int thumb_inflight = -1;
+  std::vector<int> thumb_inflight;
   std::atomic<int> thumb_generation{0};
 #ifdef BS_HAVE_FFMPEG
   std::unique_ptr<MediaFile> media;
@@ -194,6 +222,22 @@ struct App {
   RECT split_mid = {};
   int content_top = 0;
   int list_height = 0;
+  // Playback worker: decodes in display order and paces frames.
+  bool playing = false;
+  HANDLE play_thread = nullptr;
+  HANDLE play_stop = nullptr;
+  HANDLE play_run = nullptr;
+  std::atomic<int> play_generation{0};
+  std::atomic<bool> play_loop{false};
+  std::atomic<int> play_speed_percent{100};
+  ULONGLONG play_aux_tick = 0;
+  std::vector<int> display_to_frame;
+  // Video fullscreen state.
+  bool fullscreen = false;
+  WINDOWPLACEMENT fullscreen_placement = {};
+  LONG_PTR fullscreen_style = 0;
+  LONG_PTR fullscreen_exstyle = 0;
+  HMENU fullscreen_menu = nullptr;
 };
 
 App g_app;
@@ -202,6 +246,8 @@ constexpr UINT WM_APP_VIDEO_READY = WM_APP + 20;
 constexpr UINT WM_APP_THUMB_READY = WM_APP + 22;
 constexpr UINT WM_APP_QUALITY_READY = WM_APP + 24;
 constexpr UINT WM_APP_QUALITY_PROGRESS = WM_APP + 25;
+constexpr UINT WM_APP_PLAY_FRAME = WM_APP + 26;
+constexpr UINT WM_APP_PLAY_ENDED = WM_APP + 27;
 
 struct VideoResult {
   ImageData image;
@@ -231,6 +277,22 @@ struct ThumbResult {
   std::string error;
 };
 
+struct PlayContext {
+  int start_frame = 0;
+  int generation = 0;
+};
+
+struct PlayFrameResult {
+  ImageData image;
+  int frame = -1;
+  int generation = -1;
+};
+
+struct PlayEnded {
+  int generation = -1;
+  std::string error;
+};
+
 void requestThumbnail(int frame);
 void startThumbWorker();
 void stopThumbWorker();
@@ -238,6 +300,20 @@ void stopThumbWorker();
 void requestVideo(int frame);
 void startVideoWorker();
 void stopVideoWorker();
+void selectFrame(int index);
+void onFrameSelected(int index);
+
+void togglePlayback();
+void stopPlayback(bool sync_ui);
+void pausePlayback();
+void resumePlayback();
+void startPlaySession(int start_frame, bool run_now);
+void schedulePlayPrefetch();
+void updatePlayButton();
+void syncTimelineRange();
+void syncTimelinePosition();
+void navigateFrame(int direction);
+void toggleFullscreen(HWND hwnd);
 
 std::wstring baseName(const std::wstring& path) {
   size_t pos = path.find_last_of(L"\\/");
@@ -470,56 +546,63 @@ DWORD WINAPI qualityWorkerProc(LPVOID param) {
     double psnr_sum = 0.0;
     double ssim_sum = 0.0;
     int measured = 0;
-    for (size_t i = 0; i < stream.frames().size(); i++) {
-      if (WaitForSingleObject(g_app.quality_stop, 0) == WAIT_OBJECT_0) break;
-      bs::QualitySample& sample = result->samples[i];
-      const FrameInfo& frame = stream.frames()[i];
-      if (frame.display_index < 0 ||
-          frame.display_index >= reference.frameCount())
-        continue;
-      DecodedFrame decoded;
-      bool keyframe_only = false;
-      if (!media->decodeFrameAt(stream, static_cast<int>(i), decoded,
-                                keyframe_only, error))
-        continue;
-      if (decoded.bit_depth != depth || decoded.chroma_format != chroma ||
-          decoded.width != width || decoded.height != height)
-        continue;
-      bs::YuvFrameView view;
-      if (!reference.readFrame(frame.display_index, storage, view, error))
-        continue;
-      YuvFrameView test;
-      test.bit_depth = decoded.bit_depth;
-      test.chroma_format = decoded.chroma_format;
-      const size_t bytes = decoded.bit_depth > 8 ? 2 : 1;
-      for (int p = 0; p < 3; p++) {
-        const int pw =
-            p == 0 ? decoded.width
-                   : (chroma == 3 ? decoded.width : (decoded.width + 1) / 2);
-        const int ph =
-            p == 0 ? decoded.height
-                   : (chroma == 1 ? (decoded.height + 1) / 2 : decoded.height);
-        test.planes[p] = {decoded.planes[static_cast<size_t>(p)].data(),
-                          pw * static_cast<int>(bytes), pw, ph};
-      }
-      bs::QualityMetrics metrics;
-      std::string quality_error;
-      if (!bs::computeQuality(test, view, metrics, quality_error)) continue;
-      sample.valid = true;
-      sample.psnr_y = metrics.psnr_y;
-      sample.psnr_avg = metrics.psnr_avg;
-      sample.ssim = metrics.ssim;
-      sample.mse_avg = metrics.mse_avg;
-      sample.msad_avg = metrics.msad_avg;
-      psnr_sum += metrics.psnr_avg;
-      ssim_sum += metrics.ssim;
-      measured++;
-    }
-    result->ok = measured > 0;
+    const bool decoded = media->decodeFrames(
+        stream, 0, static_cast<int>(stream.frames().size()), false,
+        [&](int frame_index, DecodedFrame& decoded_frame) {
+          if (WaitForSingleObject(g_app.quality_stop, 0) == WAIT_OBJECT_0)
+            return false;
+          const FrameInfo& frame =
+              stream.frames()[static_cast<size_t>(frame_index)];
+          if (frame.display_index < 0 ||
+              frame.display_index >= reference.frameCount())
+            return true;
+          if (decoded_frame.bit_depth != depth ||
+              decoded_frame.chroma_format != chroma ||
+              decoded_frame.width != width || decoded_frame.height != height)
+            return true;
+          bs::YuvFrameView view;
+          if (!reference.readFrame(frame.display_index, storage, view, error))
+            return true;
+          YuvFrameView test;
+          test.bit_depth = decoded_frame.bit_depth;
+          test.chroma_format = decoded_frame.chroma_format;
+          const size_t bytes = decoded_frame.bit_depth > 8 ? 2 : 1;
+          for (int p = 0; p < 3; p++) {
+            const int pw = p == 0
+                               ? decoded_frame.width
+                               : (chroma == 3 ? decoded_frame.width
+                                              : (decoded_frame.width + 1) / 2);
+            const int ph = p == 0
+                               ? decoded_frame.height
+                               : (chroma == 1 ? (decoded_frame.height + 1) / 2
+                                              : decoded_frame.height);
+            test.planes[p] = {
+                decoded_frame.planes[static_cast<size_t>(p)].data(),
+                pw * static_cast<int>(bytes), pw, ph};
+          }
+          bs::QualityMetrics metrics;
+          std::string quality_error;
+          if (!bs::computeQuality(test, view, metrics, quality_error))
+            return true;
+          bs::QualitySample& sample =
+              result->samples[static_cast<size_t>(frame_index)];
+          sample.valid = true;
+          sample.psnr_y = metrics.psnr_y;
+          sample.psnr_avg = metrics.psnr_avg;
+          sample.ssim = metrics.ssim;
+          sample.mse_avg = metrics.mse_avg;
+          sample.msad_avg = metrics.msad_avg;
+          psnr_sum += metrics.psnr_avg;
+          ssim_sum += metrics.ssim;
+          measured++;
+          return true;
+        },
+        error);
+    result->ok = decoded && measured > 0;
     if (measured > 0) {
       result->avg_psnr = psnr_sum / measured;
       result->avg_ssim = ssim_sum / measured;
-    } else {
+    } else if (decoded) {
       result->error = "no frames matched the reference";
     }
   }
@@ -566,12 +649,7 @@ void computeQualityAsync() {
 }
 
 #ifdef BS_HAVE_FFMPEG
-void renderVideoFrame(int frame, ImageData& image, bool& keyframe_only,
-                      std::string& error) {
-  DecodedFrame decoded;
-  if (!g_app.media->decodeFrameAt(g_app.stream, frame, decoded, keyframe_only,
-                                  error))
-    return;
+void fillImage(DecodedFrame&& decoded, ImageData& image) {
   image.bgra = std::move(decoded.bgra);
   image.width = decoded.width;
   image.height = decoded.height;
@@ -582,6 +660,9 @@ void renderVideoFrame(int frame, ImageData& image, bool& keyframe_only,
   image.layout = decoded.layout;
   image.planes = std::move(decoded.planes);
   image.strides = std::move(decoded.strides);
+}
+
+void applyReferenceDiff(int frame, ImageData& image, std::string& error) {
   if (!g_app.show_diff || g_app.reference_path.empty()) return;
   const size_t index = static_cast<size_t>(frame);
   if (index >= g_app.stream.frames().size()) return;
@@ -620,6 +701,7 @@ void renderVideoFrame(int frame, ImageData& image, bool& keyframe_only,
 
 void applyPreviewColour() {
 #ifdef BS_HAVE_FFMPEG
+  if (g_app.playing) stopPlayback(false);
   if (!g_app.media) return;
   int matrix = g_app.preview_matrix;
   if (matrix < 0) {
@@ -633,6 +715,7 @@ void applyPreviewColour() {
     g_app.media->clearPreviewColour();
   else
     g_app.media->setPreviewColour(matrix, full_range);
+  g_app.preview_epoch.fetch_add(1);
   g_app.video_frame = -1;
   if (g_app.current_frame >= 0) requestVideo(g_app.current_frame);
 #endif
@@ -677,6 +760,28 @@ void createMenu(HWND hwnd) {
               tr(L"&Previous Frame\tAlt+Left", L"上一帧(&P)\tAlt+Left"));
   AppendMenuW(view, MF_STRING, IDM_VIEW_NEXT,
               tr(L"&Next Frame\tAlt+Right", L"下一帧(&N)\tAlt+Right"));
+  AppendMenuW(view, MF_STRING, IDM_VIEW_PLAY,
+              tr(L"&Play / Pause\tF8", L"播放 / 暂停(&P)\tF8"));
+  HMENU speed = CreatePopupMenu();
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_025, L"0.25x");
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_050, L"0.5x");
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_100, L"1x");
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_150, L"1.5x");
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_200, L"2x");
+  AppendMenuW(speed, MF_STRING, IDM_VIEW_SPEED_400, L"4x");
+  const int speed_percent = g_app.play_speed_percent.load();
+  const int speed_id = speed_percent <= 25    ? IDM_VIEW_SPEED_025
+                       : speed_percent <= 50  ? IDM_VIEW_SPEED_050
+                       : speed_percent <= 100 ? IDM_VIEW_SPEED_100
+                       : speed_percent <= 150 ? IDM_VIEW_SPEED_150
+                       : speed_percent <= 200 ? IDM_VIEW_SPEED_200
+                                              : IDM_VIEW_SPEED_400;
+  CheckMenuRadioItem(speed, IDM_VIEW_SPEED_025, IDM_VIEW_SPEED_400, speed_id,
+                     MF_BYCOMMAND);
+  AppendMenuW(view, MF_POPUP, reinterpret_cast<UINT_PTR>(speed),
+              tr(L"Playback &Speed", L"播放速度(&S)"));
+  AppendMenuW(view, MF_STRING | (g_app.play_loop.load() ? MF_CHECKED : 0),
+              IDM_VIEW_LOOP, tr(L"&Loop Playback", L"循环播放(&L)"));
   AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(
       view, MF_STRING, IDM_VIEW_PREV_KEY,
@@ -697,6 +802,8 @@ void createMenu(HWND hwnd) {
               tr(L"Chart: &Bit Allocation", L"图表：比特分配(&B)"));
   AppendMenuW(view, MF_STRING, IDM_VIEW_CHART_QUALITY,
               tr(L"Chart: &Quality Metrics", L"图表：质量指标(&Q)"));
+  AppendMenuW(view, MF_STRING, IDM_VIEW_CHART_RESET_ZOOM,
+              tr(L"Chart: &Reset Zoom", L"图表：重置缩放(&R)"));
   HMENU bitwin = CreatePopupMenu();
   AppendMenuW(bitwin, MF_STRING, IDM_VIEW_BITWIN_1, L"1 s");
   AppendMenuW(bitwin, MF_STRING, IDM_VIEW_BITWIN_2, L"2 s");
@@ -720,6 +827,25 @@ void createMenu(HWND hwnd) {
               tr(L"Slice/&Tile Overlay", L"Slice/Tile 叠加(&T)"));
   AppendMenuW(view, MF_STRING | (g_app.show_diff ? MF_CHECKED : 0),
               IDM_VIEW_DIFF, tr(L"&Difference View", L"差异视图(&D)"));
+  AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(view, MF_STRING, IDM_VIEW_ZOOM_IN,
+              tr(L"Zoom &In\tCtrl++", L"放大(&I)\tCtrl++"));
+  AppendMenuW(view, MF_STRING, IDM_VIEW_ZOOM_OUT,
+              tr(L"Zoom &Out\tCtrl+-", L"缩小(&O)\tCtrl+-"));
+  AppendMenuW(view, MF_STRING, IDM_VIEW_ZOOM_FIT,
+              tr(L"&Fit to Window\tCtrl+0", L"适应窗口(&F)\tCtrl+0"));
+  AppendMenuW(view, MF_STRING, IDM_VIEW_ZOOM_ACTUAL,
+              tr(L"&Actual Size\tCtrl+1", L"实际大小(&A)\tCtrl+1"));
+  AppendMenuW(
+      view,
+      MF_STRING | (g_app.video_view.crosshair() ? MF_CHECKED : MF_UNCHECKED),
+      IDM_VIEW_CROSSHAIR, tr(L"Probe &Crosshair", L"探针十字线(&C)"));
+  AppendMenuW(
+      view,
+      MF_STRING | (g_app.video_view.magnifier() ? MF_CHECKED : MF_UNCHECKED),
+      IDM_VIEW_MAGNIFIER, tr(L"Probe &Magnifier", L"探针放大镜(&M)"));
+  AppendMenuW(view, MF_STRING | (g_app.fullscreen ? MF_CHECKED : MF_UNCHECKED),
+              IDM_VIEW_FULLSCREEN, tr(L"&Fullscreen\tF11", L"全屏(&F)\tF11"));
   AppendMenuW(view, MF_STRING, IDM_VIEW_CONFORMANCE,
               tr(L"&Conformance Report...", L"合规检查(&C)..."));
   CheckMenuRadioItem(view, IDM_VIEW_CHART_SIZE, IDM_VIEW_CHART_CPB,
@@ -941,6 +1067,14 @@ void updateStatus() {
 
 void layout(HWND hwnd) {
   if (!g_app.hwnd || !g_app.status) return;
+  if (g_app.fullscreen) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    if (g_app.video_view.hwnd())
+      MoveWindow(g_app.video_view.hwnd(), 0, 0, client.right, client.bottom,
+                 TRUE);
+    return;
+  }
   SendMessageW(g_app.status, WM_SIZE, 0, 0);
   RECT rc;
   GetClientRect(hwnd, &rc);
@@ -958,6 +1092,8 @@ void layout(HWND hwnd) {
   x += px(68) + pad;
   MoveWindow(g_app.btn_next, x, y, px(68), btn_h, TRUE);
   x += px(68) + pad;
+  MoveWindow(g_app.btn_play, x, y, px(68), btn_h, TRUE);
+  x += px(68) + pad;
   MoveWindow(g_app.btn_prev_key, x, y, px(70), btn_h, TRUE);
   x += px(70) + pad;
   MoveWindow(g_app.btn_next_key, x, y, px(70), btn_h, TRUE);
@@ -966,6 +1102,11 @@ void layout(HWND hwnd) {
   MoveWindow(g_app.info, x, y, info_w, btn_h, TRUE);
 
   int top = y + btn_h + pad;
+  int timeline_h = px(24);
+  MoveWindow(g_app.timeline, pad, top,
+             std::max(0, static_cast<int>(rc.right) - 2 * pad), timeline_h,
+             TRUE);
+  top += timeline_h + pad;
   int chart_h = px(150);
   int thumb_h = px(68);
   int bottom_limit = static_cast<int>(rc.bottom) - status_h;
@@ -1032,6 +1173,104 @@ void layout(HWND hwnd) {
   InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void toggleFullscreen(HWND hwnd) {
+  if (!g_app.fullscreen) {
+    g_app.fullscreen_menu = GetMenu(hwnd);
+    g_app.fullscreen_placement.length = sizeof(WINDOWPLACEMENT);
+    GetWindowPlacement(hwnd, &g_app.fullscreen_placement);
+    g_app.fullscreen_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    g_app.fullscreen_exstyle =
+        GetWindowLongPtrW(g_app.video_view.hwnd(), GWL_EXSTYLE);
+    g_app.active_tab = 1;
+    if (g_app.tabs) {
+      TabCtrl_SetCurSel(g_app.tabs, 1);
+      ShowWindow(g_app.hex_view.hwnd(), SW_HIDE);
+      ShowWindow(g_app.refs_view.hwnd(), SW_HIDE);
+      ShowWindow(g_app.video_view.hwnd(), SW_SHOW);
+    }
+    HWND hidden[] = {g_app.btn_open,
+                     g_app.btn_prev,
+                     g_app.btn_next,
+                     g_app.btn_play,
+                     g_app.btn_prev_key,
+                     g_app.btn_next_key,
+                     g_app.info,
+                     g_app.timeline,
+                     g_app.frame_list.hwnd(),
+                     g_app.syntax_tree.hwnd(),
+                     g_app.hex_view.hwnd(),
+                     g_app.refs_view.hwnd(),
+                     g_app.chart.hwnd(),
+                     g_app.thumbnails.hwnd(),
+                     g_app.tabs,
+                     g_app.status};
+    for (HWND control : hidden) {
+      if (control) ShowWindow(control, SW_HIDE);
+    }
+    SetMenu(hwnd, nullptr);
+    DrawMenuBar(hwnd);
+    SetWindowLongPtrW(hwnd, GWL_STYLE,
+                      (g_app.fullscreen_style & ~WS_OVERLAPPEDWINDOW) |
+                          WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
+    SetWindowLongPtrW(g_app.video_view.hwnd(), GWL_EXSTYLE,
+                      g_app.fullscreen_exstyle & ~WS_EX_CLIENTEDGE);
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+      SetWindowPos(hwnd, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
+                   info.rcMonitor.right - info.rcMonitor.left,
+                   info.rcMonitor.bottom - info.rcMonitor.top,
+                   SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+      SetWindowPos(hwnd, HWND_TOP, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+                   GetSystemMetrics(SM_CYSCREEN),
+                   SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+    g_app.fullscreen = true;
+    layout(hwnd);
+    SetFocus(g_app.video_view.hwnd());
+  } else {
+    g_app.fullscreen = false;
+    SetMenu(hwnd, g_app.fullscreen_menu);
+    g_app.fullscreen_menu = nullptr;
+    DrawMenuBar(hwnd);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, g_app.fullscreen_style);
+    SetWindowLongPtrW(g_app.video_view.hwnd(), GWL_EXSTYLE,
+                      g_app.fullscreen_exstyle);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    if (g_app.fullscreen_placement.length)
+      SetWindowPlacement(hwnd, &g_app.fullscreen_placement);
+    HWND shown[] = {g_app.btn_open,
+                    g_app.btn_prev,
+                    g_app.btn_next,
+                    g_app.btn_play,
+                    g_app.btn_prev_key,
+                    g_app.btn_next_key,
+                    g_app.info,
+                    g_app.timeline,
+                    g_app.frame_list.hwnd(),
+                    g_app.syntax_tree.hwnd(),
+                    g_app.chart.hwnd(),
+                    g_app.thumbnails.hwnd(),
+                    g_app.tabs,
+                    g_app.status,
+                    g_app.video_view.hwnd()};
+    for (HWND control : shown) {
+      if (control) ShowWindow(control, SW_SHOW);
+    }
+    ShowWindow(g_app.hex_view.hwnd(),
+               g_app.active_tab == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_app.refs_view.hwnd(),
+               g_app.active_tab == 2 ? SW_SHOW : SW_HIDE);
+    if (HMENU menu = GetMenu(hwnd))
+      CheckMenuItem(menu, IDM_VIEW_FULLSCREEN, MF_BYCOMMAND | MF_UNCHECKED);
+    layout(hwnd);
+    InvalidateRect(hwnd, nullptr, TRUE);
+  }
+}
+
 int hitSplitter(int x, int y) {
   const int slop = px(2);
   auto inside = [&](const RECT& r) {
@@ -1044,6 +1283,7 @@ int hitSplitter(int x, int y) {
 }
 
 void resetUi() {
+  stopPlayback(false);
   g_app.loaded = false;
   g_app.current_frame = -1;
   g_app.path.clear();
@@ -1052,6 +1292,13 @@ void resetUi() {
                                 L"打开媒体文件（Ctrl+O，或拖放文件）"));
   EnableWindow(g_app.btn_prev, FALSE);
   EnableWindow(g_app.btn_next, FALSE);
+  EnableWindow(g_app.btn_play, FALSE);
+  if (g_app.timeline) {
+    SendMessageW(g_app.timeline, TBM_SETRANGE, TRUE, MAKELPARAM(0, 0));
+    SendMessageW(g_app.timeline, TBM_SETPOS, TRUE, 0);
+    EnableWindow(g_app.timeline, FALSE);
+  }
+  g_app.display_to_frame.clear();
   EnableWindow(g_app.btn_prev_key, FALSE);
   EnableWindow(g_app.btn_next_key, FALSE);
   g_app.frame_list.setStream(nullptr);
@@ -1087,6 +1334,36 @@ void onSyntaxSelected() {
 }
 
 DWORD WINAPI videoWorkerProc(LPVOID) {
+  // Decoded preview frames around recent requests. Stepping through the frame
+  // list hits this cache instead of decoding the GOP again.
+  std::map<int, ImageData> cache;
+  size_t cache_bytes = 0;
+  int cache_epoch = -1;
+  constexpr size_t kCacheBudget = 128u * 1024u * 1024u;
+  constexpr int kLookback = 4;
+  constexpr int kLookahead = 8;
+  auto imageBytes = [](const ImageData& image) {
+    size_t total = image.bgra.size();
+    for (const auto& plane : image.planes) total += plane.size();
+    return total;
+  };
+  auto evict = [&](int center) {
+    while (cache_bytes > kCacheBudget && cache.size() > 1) {
+      auto victim = cache.end();
+      int best = -1;
+      for (auto it = cache.begin(); it != cache.end(); ++it) {
+        if (it->first == center) continue;
+        const int distance = std::abs(it->first - center);
+        if (victim == cache.end() || distance > best) {
+          victim = it;
+          best = distance;
+        }
+      }
+      if (victim == cache.end()) break;
+      cache_bytes -= imageBytes(victim->second);
+      cache.erase(victim);
+    }
+  };
   for (;;) {
     HANDLE handles[2] = {g_app.video_stop_event, g_app.video_event};
     DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
@@ -1106,13 +1383,65 @@ DWORD WINAPI videoWorkerProc(LPVOID) {
     result->generation = generation;
 #ifdef BS_HAVE_FFMPEG
     if (g_app.media) {
-      DecodedFrame decoded;
-      result->ok = g_app.media->decodeFrameAt(
-          g_app.stream, frame, decoded, result->keyframe_only, result->error);
-      if (result->ok) {
-        renderVideoFrame(frame, result->image, result->keyframe_only,
-                         result->error);
-        if (result->image.bgra.empty()) result->ok = false;
+      const int epoch = g_app.preview_epoch.load();
+      if (epoch != cache_epoch) {
+        cache.clear();
+        cache_bytes = 0;
+        cache_epoch = epoch;
+      }
+      auto it = cache.find(frame);
+      if (it == cache.end()) {
+        const auto& frames = g_app.stream.frames();
+        const int count = static_cast<int>(frames.size());
+        if (frame >= 0 && frame < count) {
+          int first = frame - kLookback;
+          const int gop = frames[static_cast<size_t>(frame)].gop_start;
+          if (gop >= 0 && first < gop) first = gop;
+          if (first < 0) first = 0;
+          const int last = std::min(count, frame + kLookahead + 1);
+          std::string decode_error;
+          int lookahead_limit = kLookahead;
+          bool sized = false;
+          int after = 0;
+          g_app.media->decodeFrames(
+              g_app.stream, first, last, true,
+              [&](int index, DecodedFrame& decoded) {
+                ImageData image;
+                fillImage(std::move(decoded), image);
+                const size_t bytes = imageBytes(image);
+                if (!sized) {
+                  sized = true;
+                  const size_t fit = kCacheBudget / std::max<size_t>(1, bytes);
+                  lookahead_limit = std::min(
+                      kLookahead, std::max(1, static_cast<int>(fit) - 1));
+                }
+                cache_bytes += bytes;
+                auto existing = cache.find(index);
+                if (existing != cache.end()) {
+                  cache_bytes -= imageBytes(existing->second);
+                  existing->second = std::move(image);
+                } else {
+                  cache.emplace(index, std::move(image));
+                }
+                evict(frame);
+                if (index > frame && ++after >= lookahead_limit) return false;
+                return true;
+              },
+              decode_error,
+              DecodeOptions{false, 0, false, [] {
+                              return WaitForSingleObject(g_app.video_stop_event,
+                                                         0) == WAIT_OBJECT_0;
+                            }});
+          if (!decode_error.empty()) result->error = decode_error;
+        }
+        it = cache.find(frame);
+      }
+      if (it != cache.end()) {
+        result->image = it->second;
+        applyReferenceDiff(frame, result->image, result->error);
+        result->ok = true;
+      } else if (result->error.empty()) {
+        result->error = "no decoded image";
       }
     } else {
       result->error = "no media";
@@ -1173,41 +1502,381 @@ void requestVideo(int frame) {
 #endif
 }
 
+constexpr UINT_PTR kPlayPrefetchTimer = 1;
+
+int playbackIntervalMs() {
+  double fps = g_app.stream.fps();
+  if (fps <= 0.0 || fps > 240.0) fps = 25.0;
+  int speed = g_app.play_speed_percent.load();
+  if (speed < 25) speed = 25;
+  if (speed > 800) speed = 800;
+  int interval = static_cast<int>(1000.0 * 100.0 / (fps * speed) + 0.5);
+  return std::min(std::max(interval, 4), 1000);
+}
+
+void updatePlayButton() {
+  if (!g_app.btn_play) return;
+  SetWindowTextW(g_app.btn_play,
+                 g_app.playing ? tr(L"Pause", L"暂停") : tr(L"Play", L"播放"));
+}
+
+DWORD WINAPI playWorkerProc(LPVOID param) {
+  auto* context = static_cast<PlayContext*>(param);
+  const int generation = context->generation;
+  const int start_frame = context->start_frame;
+  delete context;
+  auto* ended = new PlayEnded();
+  ended->generation = generation;
+  bool stop_requested = false;
+  HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+  if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+  auto waitMicros = [&](long long us) {
+    if (us <= 0) return false;
+    const DWORD ms = static_cast<DWORD>((us + 999) / 1000);
+    if (!timer)
+      return WaitForSingleObject(g_app.play_stop, ms) == WAIT_OBJECT_0;
+    LARGE_INTEGER due = {};
+    due.QuadPart = -us * 10;  // 100 ns units, relative
+    if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+      return WaitForSingleObject(g_app.play_stop, ms) == WAIT_OBJECT_0;
+    HANDLE events[2] = {g_app.play_stop, timer};
+    return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0;
+  };
+  using PlayClock = std::chrono::steady_clock;
+  PlayClock::time_point next_deadline = PlayClock::now();
+  auto pace = [&](int interval) {
+    const PlayClock::time_point now = PlayClock::now();
+    next_deadline += std::chrono::milliseconds(interval);
+    if (next_deadline <= now)
+      next_deadline = now + std::chrono::milliseconds(interval);
+    const auto remaining = next_deadline - now;
+    if (remaining <= PlayClock::duration::zero()) return false;
+    const long long us =
+        std::chrono::duration_cast<std::chrono::microseconds>(remaining)
+            .count();
+    return waitMicros(us);
+  };
+#ifdef BS_HAVE_FFMPEG
+  const Stream& stream = g_app.stream;
+  const auto& frames = stream.frames();
+  const int frame_count = static_cast<int>(frames.size());
+  int decode_start = 0;
+  int start_display = 0;
+  if (start_frame >= 0 && start_frame < frame_count) {
+    decode_start = frames[static_cast<size_t>(start_frame)].gop_start >= 0
+                       ? frames[static_cast<size_t>(start_frame)].gop_start
+                       : start_frame;
+    start_display = frames[static_cast<size_t>(start_frame)].display_index;
+  }
+  if (start_display < 0) start_display = 0;
+
+  MediaFile media;
+  std::vector<uint8_t> es;
+  bool ready = media.open(utf8(g_app.path), ended->error) &&
+               media.extractAnnexB(es, ended->error);
+  if (ready) {
+    int matrix = g_app.preview_matrix;
+    if (matrix < 0)
+      matrix = stream.colourDescription().present
+                   ? stream.colourDescription().matrix
+                   : 1;
+    const bool preview_full = g_app.preview_range < 0
+                                  ? stream.videoFullRange()
+                                  : g_app.preview_range == 1;
+    if (g_app.preview_matrix >= 0 || g_app.preview_range >= 0)
+      media.setPreviewColour(matrix, preview_full);
+    const ColourDescription colour = stream.colourDescription();
+    const bool full_range = stream.videoFullRange();
+    bool first_pass = true;
+    for (;;) {
+      const int pass_start = first_pass ? decode_start : 0;
+      const int pass_display = first_pass ? start_display : 0;
+      const bool pass_threaded = first_pass ? decode_start == 0 : true;
+      std::string pass_error;
+      const bool ok = media.decodeFrames(
+          stream, pass_start, frame_count, true,
+          [&](int frame_index, DecodedFrame& decoded) {
+            // Keep the decoder positioned at this frame while paused so
+            // resuming never decodes the GOP again.
+            HANDLE run_events[2] = {g_app.play_stop, g_app.play_run};
+            if (WaitForMultipleObjects(2, run_events, FALSE, INFINITE) ==
+                WAIT_OBJECT_0) {
+              stop_requested = true;
+              return false;
+            }
+            auto* result = new PlayFrameResult();
+            result->generation = generation;
+            result->frame = frame_index;
+            result->image.bgra = std::move(decoded.bgra);
+            result->image.width = decoded.width;
+            result->image.height = decoded.height;
+            result->image.bit_depth = decoded.bit_depth;
+            result->image.chroma_format = decoded.chroma_format;
+            result->image.matrix = colour.matrix;
+            result->image.full_range = full_range;
+            result->image.layout = decoded.layout;
+            result->image.planes = std::move(decoded.planes);
+            result->image.strides = std::move(decoded.strides);
+            if (!PostMessageW(g_app.hwnd, WM_APP_PLAY_FRAME, 0,
+                              reinterpret_cast<LPARAM>(result)))
+              delete result;
+            if (pace(playbackIntervalMs())) {
+              stop_requested = true;
+              return false;
+            }
+            return true;
+          },
+          pass_error,
+          DecodeOptions{true, pass_display, pass_threaded, [] {
+                          return WaitForSingleObject(g_app.play_stop, 0) ==
+                                 WAIT_OBJECT_0;
+                        }});
+      if (stop_requested) break;
+      if (WaitForSingleObject(g_app.play_stop, 0) == WAIT_OBJECT_0) break;
+      if (!ok) {
+        ended->error =
+            pass_error.empty() ? "playback decode failed" : pass_error;
+        break;
+      }
+      if (!g_app.play_loop.load()) break;
+      first_pass = false;
+    }
+  }
+#else
+  ended->error = "FFmpeg media layer not built";
+#endif
+  if (timer) CloseHandle(timer);
+  if (!PostMessageW(g_app.hwnd, WM_APP_PLAY_ENDED, 0,
+                    reinterpret_cast<LPARAM>(ended)))
+    delete ended;
+  return 0;
+}
+
+void startPlaySession(int start_frame, bool run_now) {
+#ifdef BS_HAVE_FFMPEG
+  if (!g_app.loaded || !g_app.media || g_app.stream.frames().empty()) return;
+#else
+  return;
+#endif
+  if (g_app.play_thread) return;
+  const auto& frames = g_app.stream.frames();
+  if (start_frame < 0 || start_frame >= static_cast<int>(frames.size()))
+    start_frame = 0;
+  if (frames[static_cast<size_t>(start_frame)].display_index >=
+      static_cast<int>(frames.size()) - 1) {
+    if (!run_now) return;
+    start_frame = 0;
+  }
+  KillTimer(g_app.hwnd, kPlayPrefetchTimer);
+  if (!g_app.play_stop)
+    g_app.play_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!g_app.play_run)
+    g_app.play_run = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!g_app.play_stop || !g_app.play_run) return;
+  ResetEvent(g_app.play_stop);
+  if (run_now)
+    SetEvent(g_app.play_run);
+  else
+    ResetEvent(g_app.play_run);
+  const int generation = g_app.play_generation.fetch_add(1) + 1;
+  auto* context = new PlayContext();
+  context->start_frame = start_frame;
+  context->generation = generation;
+  g_app.playing = run_now;
+  g_app.play_thread =
+      CreateThread(nullptr, 0, playWorkerProc, context, 0, nullptr);
+  if (!g_app.play_thread) {
+    g_app.playing = false;
+    delete context;
+  }
+  updatePlayButton();
+}
+
+void pausePlayback() {
+  if (!g_app.play_thread || !g_app.playing) return;
+  ResetEvent(g_app.play_run);
+  g_app.playing = false;
+  updatePlayButton();
+  if (g_app.loaded && g_app.current_frame >= 0)
+    onFrameSelected(g_app.current_frame);
+}
+
+void resumePlayback() {
+  if (!g_app.play_thread) return;
+  SetEvent(g_app.play_run);
+  g_app.playing = true;
+  updatePlayButton();
+}
+
+void togglePlayback() {
+  if (!g_app.loaded || g_app.stream.frames().empty()) return;
+  if (g_app.playing) {
+    pausePlayback();
+    return;
+  }
+  if (g_app.play_thread) {
+    resumePlayback();
+    return;
+  }
+  if (g_app.show_diff) {
+    MessageBoxW(g_app.hwnd,
+                tr(L"Turn off Difference View before playback.",
+                   L"播放前请先关闭差异视图。"),
+                kTitle, MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+  startPlaySession(g_app.current_frame >= 0 ? g_app.current_frame : 0, true);
+}
+
+void stopPlayback(bool sync_ui) {
+  KillTimer(g_app.hwnd, kPlayPrefetchTimer);
+  if (g_app.play_stop) SetEvent(g_app.play_stop);
+  if (g_app.play_thread) {
+    WaitForSingleObject(g_app.play_thread, INFINITE);
+    CloseHandle(g_app.play_thread);
+    g_app.play_thread = nullptr;
+  }
+  g_app.play_generation.fetch_add(1);
+  g_app.playing = false;
+  updatePlayButton();
+  if (sync_ui && g_app.loaded && g_app.current_frame >= 0)
+    onFrameSelected(g_app.current_frame);
+}
+
+void schedulePlayPrefetch() {
+  if (!g_app.hwnd) return;
+  KillTimer(g_app.hwnd, kPlayPrefetchTimer);
+#ifdef BS_HAVE_FFMPEG
+  if (!g_app.loaded || !g_app.media || g_app.stream.frames().size() < 2 ||
+      g_app.current_frame < 0 || g_app.playing || g_app.play_thread)
+    return;
+  SetTimer(g_app.hwnd, kPlayPrefetchTimer, 400, nullptr);
+#endif
+}
+
+int frameForDisplay(int display) {
+  if (display < 0 || display >= static_cast<int>(g_app.display_to_frame.size()))
+    return -1;
+  return g_app.display_to_frame[static_cast<size_t>(display)];
+}
+
+void syncTimelineRange() {
+  if (!g_app.timeline) return;
+  const int count = static_cast<int>(g_app.stream.frames().size());
+  SendMessageW(g_app.timeline, TBM_SETRANGE, TRUE,
+               MAKELPARAM(0, std::max(0, count - 1)));
+  SendMessageW(g_app.timeline, TBM_SETPAGESIZE, 0, std::max(1, count / 20));
+  EnableWindow(g_app.timeline, g_app.loaded && count > 0);
+}
+
+void syncTimelinePosition() {
+  if (!g_app.timeline || !g_app.loaded) return;
+  int position = 0;
+  if (g_app.current_frame >= 0 &&
+      g_app.current_frame < static_cast<int>(g_app.stream.frames().size())) {
+    position = g_app.stream.frames()[static_cast<size_t>(g_app.current_frame)]
+                   .display_index;
+    if (position < 0) position = g_app.current_frame;
+  }
+  SendMessageW(g_app.timeline, TBM_SETPOS, TRUE, position);
+}
+
+void navigateFrame(int direction) {
+  if (!g_app.loaded || g_app.stream.frames().empty()) return;
+  if (g_app.playing) {
+    const int count = static_cast<int>(g_app.stream.frames().size());
+    int display = 0;
+    if (g_app.current_frame >= 0)
+      display = g_app.stream.frames()[static_cast<size_t>(g_app.current_frame)]
+                    .display_index;
+    if (display < 0) display = 0;
+    display = std::min(std::max(display + direction, 0), count - 1);
+    stopPlayback(false);
+    const int frame = frameForDisplay(display);
+    selectFrame(frame >= 0 ? frame : display);
+    return;
+  }
+  selectFrame(g_app.current_frame + direction);
+}
+
 DWORD WINAPI thumbWorkerProc(LPVOID) {
   for (;;) {
     HANDLE handles[2] = {g_app.thumb_stop_event, g_app.thumb_event};
     DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
     if (wait == WAIT_OBJECT_0) break;
     if (wait != WAIT_OBJECT_0 + 1) continue;
-    int frame = -1;
-    int generation = -1;
-    EnterCriticalSection(&g_app.thumb_lock);
-    if (!g_app.thumb_queue.empty()) {
-      frame = g_app.thumb_queue.front().first;
-      generation = g_app.thumb_queue.front().second;
-      g_app.thumb_queue.pop_front();
-      g_app.thumb_inflight = frame;
-    }
-    LeaveCriticalSection(&g_app.thumb_lock);
-    if (frame < 0) continue;
 
-    auto* result = new ThumbResult();
-    result->frame = frame;
-    result->generation = generation;
-#ifdef BS_HAVE_FFMPEG
-    if (g_app.thumb_media) {
-      result->ok = g_app.thumb_media->decodeThumbnailAt(
-          g_app.stream, frame, 96, 54, result->bgra, result->error);
-      result->width = 96;
-      result->height = 54;
-    } else {
-      result->error = "no thumbnail decoder";
+    std::vector<std::pair<int, int>> batch;
+    EnterCriticalSection(&g_app.thumb_lock);
+    while (!g_app.thumb_queue.empty() && batch.size() < 64) {
+      batch.push_back(g_app.thumb_queue.front());
+      g_app.thumb_queue.pop_front();
     }
-#else
-    result->error = "FFmpeg media layer not built";
+    for (const auto& item : batch) g_app.thumb_inflight.push_back(item.first);
+    LeaveCriticalSection(&g_app.thumb_lock);
+    if (batch.empty()) continue;
+
+#ifdef BS_HAVE_FFMPEG
+    const auto& stream_frames = g_app.stream.frames();
+    std::map<int, std::vector<int>> groups;  // GOP head -> requested frames
+    for (const auto& item : batch) {
+      const int frame = item.first;
+      if (frame < 0 || frame >= static_cast<int>(stream_frames.size()))
+        continue;
+      int gop = stream_frames[static_cast<size_t>(frame)].gop_start;
+      if (gop < 0) gop = frame;
+      groups[gop].push_back(frame);
+    }
+    for (auto& group : groups) {
+      if (WaitForSingleObject(g_app.thumb_stop_event, 0) == WAIT_OBJECT_0)
+        break;
+      std::vector<int>& wanted = group.second;
+      std::sort(wanted.begin(), wanted.end());
+      wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+      if (!g_app.thumb_media) continue;
+      const int first = wanted.front();
+      const int last = wanted.back() + 1;
+      std::string decode_error;
+      g_app.thumb_media->decodeFrames(
+          g_app.stream, first, last, false,
+          [&](int frame_index, DecodedFrame& decoded) {
+            if (!std::binary_search(wanted.begin(), wanted.end(), frame_index))
+              return true;
+            std::vector<uint8_t> bgra;
+            std::string thumb_error;
+            if (!MediaFile::makeThumbnail(decoded, 96, 54, bgra, thumb_error))
+              return true;
+            auto* result = new ThumbResult();
+            result->frame = frame_index;
+            result->generation = g_app.thumb_generation.load();
+            result->bgra = std::move(bgra);
+            result->width = 96;
+            result->height = 54;
+            result->ok = true;
+            if (!PostMessageW(g_app.hwnd, WM_APP_THUMB_READY, 0,
+                              reinterpret_cast<LPARAM>(result)))
+              delete result;
+            return true;
+          },
+          decode_error,
+          DecodeOptions{false, 0, false, [] {
+                          return WaitForSingleObject(g_app.thumb_stop_event,
+                                                     0) == WAIT_OBJECT_0;
+                        }});
+    }
 #endif
-    PostMessageW(g_app.hwnd, WM_APP_THUMB_READY, 0,
-                 reinterpret_cast<LPARAM>(result));
+
+    EnterCriticalSection(&g_app.thumb_lock);
+    for (const auto& item : batch) {
+      auto it = std::find(g_app.thumb_inflight.begin(),
+                          g_app.thumb_inflight.end(), item.first);
+      if (it != g_app.thumb_inflight.end()) g_app.thumb_inflight.erase(it);
+    }
+    const bool more = !g_app.thumb_queue.empty();
+    LeaveCriticalSection(&g_app.thumb_lock);
+    if (more) SetEvent(g_app.thumb_event);
   }
   return 0;
 }
@@ -1231,7 +1900,7 @@ void stopThumbWorker() {
   if (g_app.thumb_lock_ready) {
     EnterCriticalSection(&g_app.thumb_lock);
     g_app.thumb_queue.clear();
-    g_app.thumb_inflight = -1;
+    g_app.thumb_inflight.clear();
     LeaveCriticalSection(&g_app.thumb_lock);
   }
   if (g_app.thumb_event) ResetEvent(g_app.thumb_event);
@@ -1243,7 +1912,8 @@ void requestThumbnail(int frame) {
   if (!g_app.thumb_media || frame < 0) return;
   if (g_app.thumb_thread) {
     EnterCriticalSection(&g_app.thumb_lock);
-    if (g_app.thumb_inflight == frame) {
+    if (std::find(g_app.thumb_inflight.begin(), g_app.thumb_inflight.end(),
+                  frame) != g_app.thumb_inflight.end()) {
       LeaveCriticalSection(&g_app.thumb_lock);
       return;
     }
@@ -1271,6 +1941,7 @@ void applyLanguage(HWND hwnd) {
   SetWindowTextW(g_app.btn_open, tr(L"Open...", L"打开..."));
   SetWindowTextW(g_app.btn_prev, tr(L"< Prev", L"< 上一帧"));
   SetWindowTextW(g_app.btn_next, tr(L"Next >", L"下一帧 >"));
+  updatePlayButton();
   SetWindowTextW(g_app.btn_prev_key, tr(L"Prev Key", L"上个关键帧"));
   SetWindowTextW(g_app.btn_next_key, tr(L"Next Key", L"下个关键帧"));
 
@@ -1321,11 +1992,13 @@ void onFrameSelected(int index) {
                index < static_cast<int>(g_app.stream.frames().size()) - 1);
   updateNavButtons();
   if (g_app.active_tab == 1) requestVideo(index);
+  syncTimelinePosition();
   updateStatus();
 }
 
 void selectFrame(int index) {
   if (!g_app.loaded || g_app.stream.frames().empty()) return;
+  if (g_app.playing || g_app.play_thread) stopPlayback(false);
   int last = static_cast<int>(g_app.stream.frames().size()) - 1;
   index = std::min(std::max(index, 0), last);
   EnableWindow(g_app.btn_prev, index > 0);
@@ -1333,6 +2006,8 @@ void selectFrame(int index) {
   g_app.frame_list.select(index, true);
   if (g_app.current_frame != index) onFrameSelected(index);
   updateNavButtons();
+  syncTimelinePosition();
+  schedulePlayPrefetch();
 }
 
 void updateNavButtons() {
@@ -1371,6 +2046,7 @@ void selectGop(int direction) {
 }
 
 void openFile(const std::wstring& path) {
+  stopPlayback(false);
   SetCursor(LoadCursorW(nullptr, IDC_WAIT));
   Stream loaded;
   std::string error;
@@ -1432,6 +2108,21 @@ void openFile(const std::wstring& path) {
   g_app.stream = std::move(loaded);
   g_app.loaded = true;
   g_app.path = path;
+  {
+    const auto& frames = g_app.stream.frames();
+    std::vector<size_t> order(frames.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      const int da = frames[a].display_index;
+      const int db = frames[b].display_index;
+      if (da != db) return da < db;
+      return a < b;
+    });
+    g_app.display_to_frame.resize(order.size());
+    for (size_t position = 0; position < order.size(); position++)
+      g_app.display_to_frame[position] = static_cast<int>(order[position]);
+  }
+  syncTimelineRange();
   g_app.current_frame = -1;
   g_app.video_frame = -1;
 #ifdef BS_HAVE_FFMPEG
@@ -1454,6 +2145,11 @@ void openFile(const std::wstring& path) {
   SetWindowTextW(g_app.info, streamInfoText().c_str());
   EnableWindow(g_app.btn_prev, FALSE);
   EnableWindow(g_app.btn_next, g_app.stream.frames().size() > 1);
+#ifdef BS_HAVE_FFMPEG
+  EnableWindow(g_app.btn_play, g_app.media && g_app.stream.frames().size() > 1);
+#else
+  EnableWindow(g_app.btn_play, FALSE);
+#endif
   EnableWindow(g_app.btn_prev_key, FALSE);
   EnableWindow(g_app.btn_next_key, FALSE);
   g_app.frame_list.setStream(&g_app.stream);
@@ -1741,10 +2437,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
           makeButton(hwnd, tr(L"< Prev", L"< 上一帧"), IDC_BTN_PREV);
       g_app.btn_next =
           makeButton(hwnd, tr(L"Next >", L"下一帧 >"), IDC_BTN_NEXT);
+      g_app.btn_play = makeButton(hwnd, tr(L"Play", L"播放"), IDC_BTN_PLAY);
       g_app.btn_prev_key =
           makeButton(hwnd, tr(L"Prev Key", L"上个关键帧"), IDC_BTN_PREV_KEY);
       g_app.btn_next_key =
           makeButton(hwnd, tr(L"Next Key", L"下个关键帧"), IDC_BTN_NEXT_KEY);
+      g_app.timeline = CreateWindowExW(
+          0, TRACKBAR_CLASSW, L"",
+          WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TIMELINE)),
+          g_app.inst, nullptr);
+      SendMessageW(g_app.timeline, WM_SETFONT,
+                   reinterpret_cast<WPARAM>(uiFont()), TRUE);
+      SendMessageW(g_app.timeline, TBM_SETRANGE, TRUE, MAKELPARAM(0, 0));
+      EnableWindow(g_app.timeline, FALSE);
       g_app.info = CreateWindowExW(
           0, L"STATIC",
           tr(L"Open a media file (Ctrl+O, or drag and drop)",
@@ -1797,6 +2503,36 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       layout(hwnd);
       return 0;
 
+    case WM_HSCROLL: {
+      if (reinterpret_cast<HWND>(lparam) != g_app.timeline || !g_app.loaded)
+        break;
+      const int code = LOWORD(wparam);
+      if (code == TB_THUMBTRACK) {
+        stopPlayback(false);
+        return 0;
+      }
+      if (code == TB_THUMBPOSITION || code == TB_LINEUP ||
+          code == TB_LINEDOWN || code == TB_PAGEUP || code == TB_PAGEDOWN ||
+          code == TB_TOP || code == TB_BOTTOM) {
+        const int position =
+            static_cast<int>(SendMessageW(g_app.timeline, TBM_GETPOS, 0, 0));
+        const int frame = frameForDisplay(position);
+        if (frame >= 0) selectFrame(frame);
+        return 0;
+      }
+      break;
+    }
+
+    case WM_TIMER:
+      if (wparam == kPlayPrefetchTimer) {
+        KillTimer(hwnd, kPlayPrefetchTimer);
+        if (!g_app.playing && !g_app.play_thread && g_app.loaded &&
+            g_app.current_frame >= 0)
+          startPlaySession(g_app.current_frame, false);
+        return 0;
+      }
+      break;
+
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
       RECT work = {};
@@ -1823,11 +2559,82 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
           return 0;
         case IDC_BTN_PREV:
         case IDM_VIEW_PREV:
-          selectFrame(g_app.current_frame - 1);
+          navigateFrame(-1);
           return 0;
         case IDC_BTN_NEXT:
         case IDM_VIEW_NEXT:
-          selectFrame(g_app.current_frame + 1);
+          navigateFrame(1);
+          return 0;
+        case IDC_BTN_PLAY:
+        case IDM_VIEW_PLAY:
+          togglePlayback();
+          return 0;
+        case IDM_VIEW_SPEED_025:
+        case IDM_VIEW_SPEED_050:
+        case IDM_VIEW_SPEED_100:
+        case IDM_VIEW_SPEED_150:
+        case IDM_VIEW_SPEED_200:
+        case IDM_VIEW_SPEED_400: {
+          int percent = 100;
+          switch (LOWORD(wparam)) {
+            case IDM_VIEW_SPEED_025:
+              percent = 25;
+              break;
+            case IDM_VIEW_SPEED_050:
+              percent = 50;
+              break;
+            case IDM_VIEW_SPEED_150:
+              percent = 150;
+              break;
+            case IDM_VIEW_SPEED_200:
+              percent = 200;
+              break;
+            case IDM_VIEW_SPEED_400:
+              percent = 400;
+              break;
+            default:
+              percent = 100;
+              break;
+          }
+          g_app.play_speed_percent.store(percent);
+          CheckMenuRadioItem(GetMenu(hwnd), IDM_VIEW_SPEED_025,
+                             IDM_VIEW_SPEED_400, LOWORD(wparam), MF_BYCOMMAND);
+          return 0;
+        }
+        case IDM_VIEW_LOOP:
+          g_app.play_loop.store(!g_app.play_loop.load());
+          CheckMenuItem(GetMenu(hwnd), IDM_VIEW_LOOP,
+                        MF_BYCOMMAND | (g_app.play_loop.load() ? MF_CHECKED
+                                                               : MF_UNCHECKED));
+          return 0;
+        case IDM_VIEW_ZOOM_IN:
+          g_app.video_view.zoomIn();
+          return 0;
+        case IDM_VIEW_ZOOM_OUT:
+          g_app.video_view.zoomOut();
+          return 0;
+        case IDM_VIEW_ZOOM_FIT:
+          g_app.video_view.zoomFit();
+          return 0;
+        case IDM_VIEW_ZOOM_ACTUAL:
+          g_app.video_view.zoomActual();
+          return 0;
+        case IDM_VIEW_CROSSHAIR: {
+          const bool on = !g_app.video_view.crosshair();
+          g_app.video_view.setCrosshair(on);
+          CheckMenuItem(GetMenu(hwnd), IDM_VIEW_CROSSHAIR,
+                        MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+          return 0;
+        }
+        case IDM_VIEW_MAGNIFIER: {
+          const bool on = !g_app.video_view.magnifier();
+          g_app.video_view.setMagnifier(on);
+          CheckMenuItem(GetMenu(hwnd), IDM_VIEW_MAGNIFIER,
+                        MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+          return 0;
+        }
+        case IDM_VIEW_FULLSCREEN:
+          toggleFullscreen(hwnd);
           return 0;
         case IDC_BTN_PREV_KEY:
         case IDM_VIEW_PREV_KEY:
@@ -1906,6 +2713,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
           }
           g_app.show_diff = !g_app.show_diff;
+          if (g_app.playing) stopPlayback(false);
           CheckMenuItem(
               GetMenu(hwnd), IDM_VIEW_DIFF,
               MF_BYCOMMAND | (g_app.show_diff ? MF_CHECKED : MF_UNCHECKED));
@@ -1916,6 +2724,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
           return 0;
         case IDM_VIEW_CHART_QUALITY:
           g_app.chart.setMode(ChartView::ChartMode::Quality);
+          return 0;
+        case IDM_VIEW_CHART_RESET_ZOOM:
+          g_app.chart.resetZoom();
           return 0;
         case IDM_VIEW_COMP_COLOUR:
         case IDM_VIEW_COMP_Y:
@@ -2043,7 +2854,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
 
     case WM_APP_FRAME_CHANGED:
-      onFrameSelected(static_cast<int>(wparam));
+      selectFrame(static_cast<int>(wparam));
       return 0;
 
     case WM_APP_FRAME_FROM_CHART:
@@ -2080,11 +2891,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_APP_THUMB_READY: {
       auto* result = reinterpret_cast<ThumbResult*>(lparam);
       if (result) {
-        if (g_app.thumb_lock_ready) {
-          EnterCriticalSection(&g_app.thumb_lock);
-          if (g_app.thumb_inflight == result->frame) g_app.thumb_inflight = -1;
-          LeaveCriticalSection(&g_app.thumb_lock);
-        }
         if (result->ok && result->generation == g_app.thumb_generation.load() &&
             result->frame >= 0 &&
             result->frame < static_cast<int>(g_app.stream.frames().size())) {
@@ -2121,6 +2927,56 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       }
       return 0;
     }
+
+    case WM_APP_PLAY_FRAME: {
+      auto* result = reinterpret_cast<PlayFrameResult*>(lparam);
+      if (result) {
+        if (g_app.playing &&
+            result->generation == g_app.play_generation.load()) {
+          g_app.current_frame = result->frame;
+          g_app.video_frame = result->frame;
+          g_app.frame_list.selectQuiet(result->frame, false);
+          syncTimelinePosition();
+          const ULONGLONG now = GetTickCount64();
+          if (now - g_app.play_aux_tick >= 250) {
+            g_app.play_aux_tick = now;
+            g_app.frame_list.selectQuiet(result->frame, true);
+            g_app.chart.setSelected(result->frame);
+            g_app.thumbnails.setSelected(result->frame);
+          }
+          if (g_app.show_overlay)
+            g_app.video_view.setOverlay(
+                g_app.stream.sliceOverlay(result->frame));
+          else
+            g_app.video_view.setOverlay({});
+          g_app.video_view.setImage(std::move(result->image), L"");
+          updateStatus();
+        }
+        delete result;
+      }
+      return 0;
+    }
+
+    case WM_APP_PLAY_ENDED: {
+      auto* result = reinterpret_cast<PlayEnded*>(lparam);
+      if (result) {
+        if (result->generation == g_app.play_generation.load()) {
+          if (!result->error.empty())
+            SetWindowTextW(g_app.status, wide(result->error).c_str());
+          stopPlayback(true);
+        }
+        delete result;
+      }
+      return 0;
+    }
+
+    case WM_APP_VIDEO_TOGGLE_FULLSCREEN:
+      toggleFullscreen(hwnd);
+      return 0;
+
+    case WM_APP_VIDEO_ESCAPE:
+      if (g_app.fullscreen) toggleFullscreen(hwnd);
+      return 0;
 
     case WM_PAINT: {
       PAINTSTRUCT ps;
@@ -2243,6 +3099,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
 
     case WM_DESTROY:
+      KillTimer(hwnd, kPlayPrefetchTimer);
+      stopPlayback(false);
       stopVideoWorker();
       stopThumbWorker();
       stopQualityWorker();
@@ -2273,6 +3131,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       if (g_app.video_lock_ready) {
         DeleteCriticalSection(&g_app.video_lock);
         g_app.video_lock_ready = false;
+      }
+      if (g_app.play_stop) {
+        CloseHandle(g_app.play_stop);
+        g_app.play_stop = nullptr;
+      }
+      if (g_app.play_run) {
+        CloseHandle(g_app.play_run);
+        g_app.play_run = nullptr;
       }
       PostQuitMessage(0);
       return 0;
@@ -2313,10 +3179,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   int avail_h = static_cast<int>(work.bottom - work.top) - px(40);
   if (avail_w > 0 && win_w > avail_w) win_w = avail_w;
   if (avail_h > 0 && win_h > avail_h) win_h = avail_h;
-  g_app.hwnd =
-      CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, kTitle,
-                      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, win_w,
-                      win_h, nullptr, nullptr, inst, nullptr);
+  g_app.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kWindowClass, kTitle,
+                               WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                               CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
+                               nullptr, nullptr, inst, nullptr);
   if (!g_app.hwnd) return 1;
 
   ShowWindow(g_app.hwnd, show);
@@ -2333,8 +3199,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       {FVIRTKEY | FCONTROL, 'O', IDM_FILE_OPEN},
       {FVIRTKEY | FCONTROL, 'E', IDM_FILE_EXPORT_FRAMES},
       {FVIRTKEY, VK_F5, IDM_VIEW_RELOAD},
+      {FVIRTKEY, VK_F11, IDM_VIEW_FULLSCREEN},
+      {FVIRTKEY | FCONTROL, VK_OEM_PLUS, IDM_VIEW_ZOOM_IN},
+      {FVIRTKEY | FCONTROL, VK_ADD, IDM_VIEW_ZOOM_IN},
+      {FVIRTKEY | FCONTROL, VK_OEM_MINUS, IDM_VIEW_ZOOM_OUT},
+      {FVIRTKEY | FCONTROL, VK_SUBTRACT, IDM_VIEW_ZOOM_OUT},
+      {FVIRTKEY | FCONTROL, '0', IDM_VIEW_ZOOM_FIT},
+      {FVIRTKEY | FCONTROL, '1', IDM_VIEW_ZOOM_ACTUAL},
       {FVIRTKEY | FALT, VK_LEFT, IDM_VIEW_PREV},
       {FVIRTKEY | FALT, VK_RIGHT, IDM_VIEW_NEXT},
+      {FVIRTKEY, VK_F8, IDM_VIEW_PLAY},
       {FVIRTKEY | FSHIFT, VK_LEFT, IDM_VIEW_PREV_KEY},
       {FVIRTKEY | FSHIFT, VK_RIGHT, IDM_VIEW_NEXT_KEY},
   };
