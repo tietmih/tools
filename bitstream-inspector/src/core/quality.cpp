@@ -30,18 +30,37 @@ double ssimPlane(const YuvPlaneView& a, const YuvPlaneView& b, int bit_depth,
   if (w4 < 2 || h4 < 2) return 0.0;
   const double c1 = 0.01 * 0.01 * max_value * max_value * 64.0 + 0.5;
   const double c2 = 0.03 * 0.03 * max_value * max_value * 64.0 * 63.0 + 0.5;
-  std::vector<double> s1(static_cast<size_t>(w4) * h4);
-  std::vector<double> s2(static_cast<size_t>(w4) * h4);
-  std::vector<double> s11(static_cast<size_t>(w4) * h4);
-  std::vector<double> s22(static_cast<size_t>(w4) * h4);
-  std::vector<double> s12(static_cast<size_t>(w4) * h4);
+  struct BlockSums {
+    uint32_t s1;
+    uint32_t s2;
+    uint32_t s11;
+    uint32_t s22;
+    uint32_t s12;
+  };
+  std::vector<BlockSums> blocks(static_cast<size_t>(w4) * h4);
+  const int bytes = bit_depth > 8 ? 2 : 1;
   for (int by = 0; by < h4; by++) {
     for (int bx = 0; bx < w4; bx++) {
-      double a1 = 0, a2 = 0, a11 = 0, a22 = 0, a12 = 0;
+      uint32_t a1 = 0, a2 = 0, a11 = 0, a22 = 0, a12 = 0;
       for (int y = 0; y < 4; y++) {
+        const int row = by * 4 + y;
+        const uint8_t* pa =
+            a.data + static_cast<size_t>(row) * a.stride + bx * 4 * bytes;
+        const uint8_t* pb =
+            b.data + static_cast<size_t>(row) * b.stride + bx * 4 * bytes;
         for (int x = 0; x < 4; x++) {
-          const double av = sample(a, bx * 4 + x, by * 4 + y, bit_depth);
-          const double bv = sample(b, bx * 4 + x, by * 4 + y, bit_depth);
+          uint32_t av, bv;
+          if (bytes == 2) {
+            av = static_cast<uint32_t>(pa[0]) |
+                 (static_cast<uint32_t>(pa[1]) << 8);
+            bv = static_cast<uint32_t>(pb[0]) |
+                 (static_cast<uint32_t>(pb[1]) << 8);
+            pa += 2;
+            pb += 2;
+          } else {
+            av = *pa++;
+            bv = *pb++;
+          }
           a1 += av;
           a2 += bv;
           a11 += av * av;
@@ -49,31 +68,34 @@ double ssimPlane(const YuvPlaneView& a, const YuvPlaneView& b, int bit_depth,
           a12 += av * bv;
         }
       }
-      const size_t at = static_cast<size_t>(by) * w4 + bx;
-      s1[at] = a1;
-      s2[at] = a2;
-      s11[at] = a11;
-      s22[at] = a22;
-      s12[at] = a12;
+      blocks[static_cast<size_t>(by) * w4 + bx] = {a1, a2, a11, a22, a12};
     }
   }
   double total = 0.0;
   for (int by = 0; by < h4 - 1; by++) {
     for (int bx = 0; bx < w4 - 1; bx++) {
-      double fs1 = 0, fs2 = 0, fss = 0, f12 = 0;
+      uint64_t fs1 = 0, fs2 = 0, fss = 0, f12 = 0;
       for (int dy = 0; dy < 2; dy++) {
         for (int dx = 0; dx < 2; dx++) {
-          const size_t at = static_cast<size_t>(by + dy) * w4 + (bx + dx);
-          fs1 += s1[at];
-          fs2 += s2[at];
-          fss += s11[at] + s22[at];
-          f12 += s12[at];
+          const BlockSums& s =
+              blocks[static_cast<size_t>(by + dy) * w4 + (bx + dx)];
+          fs1 += s.s1;
+          fs2 += s.s2;
+          fss += static_cast<uint64_t>(s.s11) + s.s22;
+          f12 += s.s12;
         }
       }
-      const double vars = fss * 64.0 - fs1 * fs1 - fs2 * fs2;
-      const double covar = f12 * 64.0 - fs1 * fs2;
-      total += (2.0 * fs1 * fs2 + c1) * (2.0 * covar + c2) /
-               ((fs1 * fs1 + fs2 * fs2 + c1) * (vars + c2));
+      const double vars = static_cast<double>(fss) * 64.0 -
+                          static_cast<double>(fs1 * fs1) -
+                          static_cast<double>(fs2 * fs2);
+      const double covar =
+          static_cast<double>(f12) * 64.0 - static_cast<double>(fs1 * fs2);
+      total +=
+          (2.0 * static_cast<double>(fs1) * static_cast<double>(fs2) + c1) *
+          (2.0 * covar + c2) /
+          ((static_cast<double>(fs1 * fs1) + static_cast<double>(fs2 * fs2) +
+            c1) *
+           (vars + c2));
     }
   }
   return total / static_cast<double>((w4 - 1) * (h4 - 1));
@@ -132,19 +154,33 @@ bool computeQuality(const YuvFrameView& test, const YuvFrameView& reference,
   for (int p = 0; p < 3; p++) {
     const YuvPlaneView& a = test.planes[p];
     const YuvPlaneView& b = reference.planes[p];
-    double sum = 0.0;
-    double sum_abs = 0.0;
+    const bool wide = test.bit_depth > 8;
+    uint64_t sum = 0;
+    uint64_t sum_abs = 0;
     for (int y = 0; y < a.height; y++) {
-      for (int x = 0; x < a.width; x++) {
-        const double d = static_cast<double>(sample(a, x, y, test.bit_depth)) -
-                         static_cast<double>(sample(b, x, y, test.bit_depth));
-        sum += d * d;
-        sum_abs += std::fabs(d);
+      const uint8_t* pa = a.data + static_cast<size_t>(y) * a.stride;
+      const uint8_t* pb = b.data + static_cast<size_t>(y) * b.stride;
+      if (wide) {
+        for (int x = 0; x < a.width; x++) {
+          const int va = static_cast<int>(pa[0] | (pa[1] << 8));
+          const int vb = static_cast<int>(pb[0] | (pb[1] << 8));
+          const int d = va - vb;
+          sum += static_cast<uint64_t>(d * d);
+          sum_abs += static_cast<uint64_t>(d < 0 ? -d : d);
+          pa += 2;
+          pb += 2;
+        }
+      } else {
+        for (int x = 0; x < a.width; x++) {
+          const int d = static_cast<int>(pa[x]) - static_cast<int>(pb[x]);
+          sum += static_cast<uint64_t>(d * d);
+          sum_abs += static_cast<uint64_t>(d < 0 ? -d : d);
+        }
       }
     }
     area[p] = static_cast<double>(a.width) * a.height;
-    mse[p] = sum / area[p];
-    msad[p] = sum_abs / area[p];
+    mse[p] = static_cast<double>(sum) / area[p];
+    msad[p] = static_cast<double>(sum_abs) / area[p];
     total_area += area[p];
   }
   const double w0 = area[0] / total_area;

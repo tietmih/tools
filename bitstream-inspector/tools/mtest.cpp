@@ -102,7 +102,8 @@ int main(int argc, char** argv) {
                  "usage: mtest <file> [--frame N] [--ppm out.ppm] "
                  "[--yuv out.yuv] [--range start:end] [--ts] "
                  "[--ref ref.yuv] [--ref-format fmt] [--quality] "
-                 "[--quality-csv out.csv] [--yuv-format fmt]\n");
+                 "[--quality-csv out.csv] [--yuv-format fmt] "
+                 "[--display-order]\n");
     return 2;
   }
   for (int i = 2; i < argc; i++) {
@@ -172,6 +173,7 @@ int main(int argc, char** argv) {
   const char* quality_csv = nullptr;
   const char* yuv_format = nullptr;
   bool quality = false;
+  bool display_order = false;
   for (int i = 2; i < argc; i++) {
     if (std::strcmp(argv[i], "--frame") == 0 && i + 1 < argc)
       frame_index = std::atoi(argv[++i]);
@@ -191,6 +193,8 @@ int main(int argc, char** argv) {
       quality_csv = argv[++i];
     else if (std::strcmp(argv[i], "--yuv-format") == 0 && i + 1 < argc)
       yuv_format = argv[++i];
+    else if (std::strcmp(argv[i], "--display-order") == 0)
+      display_order = true;
   }
   if (quality && ref_path) {
     int chroma = 1;
@@ -218,12 +222,14 @@ int main(int argc, char** argv) {
       return stream.frames()[a].display_index <
              stream.frames()[b].display_index;
     });
+    std::vector<QualityMetrics> samples(stream.frames().size());
+    std::vector<bool> measured(stream.frames().size(), false);
     std::vector<uint8_t> ref;
     int ref_w = 0, ref_h = 0;
-    double mse_y = 0.0, mse_u = 0.0, mse_v = 0.0, mse_avg = 0.0;
-    double ssim_sum = 0.0;
-    int count = 0;
     int max_value = 255;
+    std::string quality_error;
+    bool format_error = false;
+    int remaining = -1;
     FILE* csv = nullptr;
     if (quality_csv) {
       csv = std::fopen(quality_csv, "wb");
@@ -235,69 +241,100 @@ int main(int argc, char** argv) {
                      "ssim,mse_y,mse_avg,msad_y,msad_avg\r\n");
       }
     }
+    std::fseek(ref_file, 0, SEEK_END);
+    const long ref_size = std::ftell(ref_file);
+    std::fseek(ref_file, 0, SEEK_SET);
+    const bool decode_ok = media.decodeFrames(
+        stream, 0, static_cast<int>(stream.frames().size()), false,
+        [&](int frame_index, DecodedFrame& frame) {
+          if (ref_w == 0) {
+            ref_w = frame.width;
+            ref_h = frame.height;
+            if (frame.chroma_format != chroma || frame.bit_depth != depth) {
+              quality_error = "reference format does not match decoded frame";
+              format_error = true;
+              return false;
+            }
+            const size_t cw = (chroma == 3) ? ref_w : (ref_w + 1) / 2;
+            const size_t ch = (chroma == 1) ? (ref_h + 1) / 2 : ref_h;
+            const size_t bytes = depth > 8 ? 2 : 1;
+            ref.resize((static_cast<size_t>(ref_w) * ref_h + 2 * cw * ch) *
+                       bytes);
+            const int ref_frames = static_cast<int>(ref_size / ref.size());
+            remaining = 0;
+            for (const auto& frame_info : stream.frames()) {
+              if (frame_info.display_index >= 0 &&
+                  frame_info.display_index < ref_frames)
+                remaining++;
+            }
+            if (remaining == 0) {
+              quality_error = "reference YUV ends before the first frame";
+              return false;
+            }
+          }
+          const FrameInfo& info =
+              stream.frames()[static_cast<size_t>(frame_index)];
+          if (info.display_index < 0 || ref.empty()) return true;
+          const long offset = static_cast<long>(info.display_index) *
+                              static_cast<long>(ref.size());
+          if (static_cast<long long>(offset) +
+                  static_cast<long long>(ref.size()) >
+              ref_size)
+            return true;
+          if (std::fseek(ref_file, offset, SEEK_SET) != 0) return true;
+          if (std::fread(ref.data(), 1, ref.size(), ref_file) != ref.size())
+            return true;
+          const size_t cw = (chroma == 3) ? ref_w : (ref_w + 1) / 2;
+          const size_t ch = (chroma == 1) ? (ref_h + 1) / 2 : ref_h;
+          const size_t bytes = depth > 8 ? 2 : 1;
+          YuvFrameView test;
+          YuvFrameView reference;
+          test.bit_depth = reference.bit_depth = depth;
+          test.chroma_format = reference.chroma_format = chroma;
+          for (int p = 0; p < 3; p++) {
+            const int pw = p == 0 ? ref_w : static_cast<int>(cw);
+            const int ph = p == 0 ? ref_h : static_cast<int>(ch);
+            test.planes[p] = {frame.planes[static_cast<size_t>(p)].data(),
+                              frame.strides[static_cast<size_t>(p)], pw, ph};
+          }
+          size_t offset_in_frame = 0;
+          for (int p = 0; p < 3; p++) {
+            const int pw = p == 0 ? ref_w : static_cast<int>(cw);
+            const int ph = p == 0 ? ref_h : static_cast<int>(ch);
+            reference.planes[p] = {ref.data() + offset_in_frame,
+                                   pw * static_cast<int>(bytes), pw, ph};
+            offset_in_frame += static_cast<size_t>(pw) * ph * bytes;
+          }
+          QualityMetrics metrics;
+          std::string error_text;
+          if (!computeQuality(test, reference, metrics, error_text)) {
+            quality_error = error_text;
+            format_error = true;
+            return false;
+          }
+          samples[static_cast<size_t>(frame_index)] = metrics;
+          measured[static_cast<size_t>(frame_index)] = true;
+          max_value = metrics.max_value;
+          remaining--;
+          return remaining != 0;
+        },
+        error);
+    std::fclose(ref_file);
+    if (!decode_ok || format_error || !quality_error.empty()) {
+      if (!quality_error.empty())
+        std::fprintf(stderr, "quality failed: %s\n", quality_error.c_str());
+      else
+        std::fprintf(stderr, "decode failed: %s\n", error.c_str());
+      if (csv) std::fclose(csv);
+      return 1;
+    }
+    double mse_y = 0.0, mse_u = 0.0, mse_v = 0.0, mse_avg = 0.0;
+    double ssim_sum = 0.0;
+    int count = 0;
     for (size_t position = 0; position < order.size(); position++) {
       const int frame_index = static_cast<int>(order[position]);
-      DecodedFrame frame;
-      bool keyframe_only = false;
-      if (!media.decodeFrameAt(stream, frame_index, frame, keyframe_only,
-                               error)) {
-        std::fprintf(stderr, "decode failed: %s\n", error.c_str());
-        std::fclose(ref_file);
-        if (csv) std::fclose(csv);
-        return 1;
-      }
-      if (ref_w == 0) {
-        ref_w = frame.width;
-        ref_h = frame.height;
-        if (frame.chroma_format != chroma || frame.bit_depth != depth) {
-          std::fprintf(stderr,
-                       "reference format does not match decoded "
-                       "frame\n");
-          std::fclose(ref_file);
-          if (csv) std::fclose(csv);
-          return 1;
-        }
-        const size_t cw = (chroma == 3) ? ref_w : (ref_w + 1) / 2;
-        const size_t ch = (chroma == 1) ? (ref_h + 1) / 2 : ref_h;
-        const size_t bytes = depth > 8 ? 2 : 1;
-        const size_t frame_size =
-            (static_cast<size_t>(ref_w) * ref_h + 2 * cw * ch) * bytes;
-        ref.resize(frame_size);
-      }
-      if (std::fread(ref.data(), 1, ref.size(), ref_file) != ref.size()) {
-        std::fprintf(stderr, "reference YUV ended before frame %zu\n",
-                     position);
-        break;
-      }
-      const size_t cw = (chroma == 3) ? ref_w : (ref_w + 1) / 2;
-      const size_t ch = (chroma == 1) ? (ref_h + 1) / 2 : ref_h;
-      const size_t bytes = depth > 8 ? 2 : 1;
-      YuvFrameView test;
-      YuvFrameView reference;
-      test.bit_depth = reference.bit_depth = depth;
-      test.chroma_format = reference.chroma_format = chroma;
-      for (int p = 0; p < 3; p++) {
-        const int pw = p == 0 ? ref_w : static_cast<int>(cw);
-        const int ph = p == 0 ? ref_h : static_cast<int>(ch);
-        test.planes[p] = {frame.planes[static_cast<size_t>(p)].data(),
-                          frame.strides[static_cast<size_t>(p)], pw, ph};
-      }
-      size_t offset = 0;
-      for (int p = 0; p < 3; p++) {
-        const int pw = p == 0 ? ref_w : static_cast<int>(cw);
-        const int ph = p == 0 ? ref_h : static_cast<int>(ch);
-        reference.planes[p] = {ref.data() + offset,
-                               pw * static_cast<int>(bytes), pw, ph};
-        offset += static_cast<size_t>(pw) * ph * bytes;
-      }
-      QualityMetrics metrics;
-      std::string quality_error;
-      if (!computeQuality(test, reference, metrics, quality_error)) {
-        std::fprintf(stderr, "quality failed: %s\n", quality_error.c_str());
-        std::fclose(ref_file);
-        if (csv) std::fclose(csv);
-        return 1;
-      }
+      if (!measured[static_cast<size_t>(frame_index)]) continue;
+      const QualityMetrics& metrics = samples[static_cast<size_t>(frame_index)];
       mse_y += metrics.mse_y;
       mse_u += metrics.mse_u;
       mse_v += metrics.mse_v;
@@ -320,7 +357,6 @@ int main(int argc, char** argv) {
                      metrics.msad_avg);
       }
     }
-    std::fclose(ref_file);
     if (csv) std::fclose(csv);
     if (count > 0) {
       auto psnr = [&](double mse) {
@@ -335,6 +371,31 @@ int main(int argc, char** argv) {
           ssim_sum / count);
     }
     return count > 0 ? 0 : 1;
+  }
+
+  if (display_order && yuv_path && !range) {
+    FILE* out = std::fopen(yuv_path, "wb");
+    if (!out) {
+      std::fprintf(stderr, "cannot write %s\n", yuv_path);
+      return 1;
+    }
+    int written = 0;
+    const bool decode_ok = media.decodeFrames(
+        stream, 0, static_cast<int>(stream.frames().size()), false,
+        [&](int, DecodedFrame& frame) {
+          const bool ok = writeYuvPlanes(out, frame);
+          if (ok) written++;
+          return ok;
+        },
+        error, DecodeOptions{true, 0, true, {}});
+    std::fclose(out);
+    std::printf("wrote %s (%d frames, display order)\n", yuv_path, written);
+    if (!decode_ok || written != static_cast<int>(stream.frames().size())) {
+      if (error.empty()) error = "not all frames were decoded";
+      std::fprintf(stderr, "decode failed: %s\n", error.c_str());
+      return 1;
+    }
+    return 0;
   }
 
   if (range && yuv_path) {
@@ -355,21 +416,20 @@ int main(int argc, char** argv) {
       return 1;
     }
     int written = 0;
-    for (int index = first; index < last; index++) {
-      DecodedFrame frame;
-      bool keyframe_only = false;
-      if (!media.decodeFrameAt(stream, index, frame, keyframe_only, error))
-        break;
-      if (target != YuvLayout::None) {
-        if (!writeConvertedYuv(out, frame, target)) break;
-      } else if (!writeYuvPlanes(out, frame)) {
-        break;
-      }
-      written++;
-    }
+    const bool decode_ok = media.decodeFrames(
+        stream, first, last, false,
+        [&](int, DecodedFrame& frame) {
+          const bool ok = target != YuvLayout::None
+                              ? writeConvertedYuv(out, frame, target)
+                              : writeYuvPlanes(out, frame);
+          if (ok) written++;
+          return ok;
+        },
+        error);
     std::fclose(out);
     std::printf("wrote %s (%d frames)\n", yuv_path, written);
-    if (written != last - first) {
+    if (!decode_ok || written != last - first) {
+      if (error.empty()) error = "not all requested frames were decoded";
       std::fprintf(stderr, "decode failed: %s\n", error.c_str());
       return 1;
     }
@@ -379,8 +439,8 @@ int main(int argc, char** argv) {
   if (ppm_path || yuv_path) {
     DecodedFrame frame;
     bool keyframe_only = false;
-    if (!media.decodeFrameAt(stream, frame_index, frame, keyframe_only,
-                             error)) {
+    if (!media.decodeFrameAt(stream, frame_index, frame, keyframe_only, error,
+                             ppm_path != nullptr)) {
       std::fprintf(stderr, "decode failed: %s\n", error.c_str());
       return 1;
     }

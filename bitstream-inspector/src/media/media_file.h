@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,15 @@ struct DecodedFrame {
   std::vector<int> strides;
 };
 
+struct DecodeOptions {
+  bool display_order = false;
+  int first_display = 0;
+  bool threaded = false;
+  // Checked for every decoded picture, including pictures skipped by
+  // first_display; returning true aborts the pass.
+  std::function<bool()> cancel;
+};
+
 // Demuxes a media file and converts the selected H.264/HEVC stream to Annex B.
 // Requires the FFmpeg libraries; the rest of the application stays unaware of
 // FFmpeg types.
@@ -73,22 +83,42 @@ class MediaFile {
   bool decodeFrameAt(const Stream& stream, int frame_index,
                      std::vector<uint8_t>& bgra, int& width, int& height,
                      bool& keyframe_only, std::string& error);
-  // Decode one frame with both BGRA and native YUV planes.
+  // Decode one frame with native YUV planes and, when want_bgra is true, a
+  // BGRA preview.
   bool decodeFrameAt(const Stream& stream, int frame_index, DecodedFrame& frame,
-                     bool& keyframe_only, std::string& error);
+                     bool& keyframe_only, std::string& error,
+                     bool want_bgra = true);
   bool decodeThumbnailAt(const Stream& stream, int frame_index, int width,
                          int height, std::vector<uint8_t>& bgra,
                          std::string& error);
+  // Scale a decoded frame's native YUV planes down to BGRA. This does not
+  // need the full-size BGRA preview, so batch thumbnail decoding can skip it.
+  static bool makeThumbnail(const DecodedFrame& frame, int width, int height,
+                            std::vector<uint8_t>& bgra, std::string& error);
   // Decode one packet index directly (timestamp matching).
   bool decodePacket(int packet_index, std::vector<uint8_t>& bgra, int& width,
                     int& height, std::string& error);
-  // Decode one packet index directly into BGRA and native YUV planes.
+  // Decode one packet index directly into native YUV planes and, when
+  // want_bgra is true, a BGRA preview.
   bool decodePacketFrame(int packet_index, DecodedFrame& frame,
-                         std::string& error);
+                         std::string& error, bool want_bgra = true);
+
+  // Decode frames [first, last) in one decoder pass instead of seeking back
+  // to the GOP start for every frame. With display_order false, frames reach
+  // the sink in stream (coded) order; with display_order true they arrive in
+  // presentation order as the decoder outputs them, and first_display skips
+  // presentation frames before that display index (useful for playback).
+  // Return false from the sink to stop early. BGRA is only produced when
+  // want_bgra is true. Returns false on a setup or decode error; frames the
+  // decoder does not produce are simply not delivered.
+  using DecodeSink = std::function<bool(int frame_index, DecodedFrame& frame)>;
+  bool decodeFrames(const Stream& stream, int first, int last, bool want_bgra,
+                    const DecodeSink& sink, std::string& error,
+                    const DecodeOptions& options = DecodeOptions());
 
  private:
   bool decodeRawFrame(const Stream& stream, int frame_index, DecodedFrame& out,
-                      bool& keyframe_only, std::string& error);
+                      bool& keyframe_only, std::string& error, bool want_bgra);
   struct Impl;
   Impl* impl_ = nullptr;
 };

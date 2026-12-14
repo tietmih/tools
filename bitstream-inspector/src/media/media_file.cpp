@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <unordered_map>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -59,6 +61,7 @@ struct MediaFile::Impl {
   int preview_matrix = 2;
   bool preview_full_range = false;
   bool preview_override = false;
+  bool threaded_requested_ = false;
 
   ~Impl() { reset(); }
 
@@ -74,6 +77,7 @@ struct MediaFile::Impl {
     extracted = false;
     extradata_annexb.clear();
     codec_id = AV_CODEC_ID_NONE;
+    threaded_requested_ = false;
     info = ContainerInfo();
   }
 
@@ -175,9 +179,11 @@ struct MediaFile::Impl {
     }
     dec->pkt_timebase = st->time_base;
     // Frame-level threading creates per-thread parameter-set copies; after a
-    // seek the injected SPS/PPS only reach the main context. Single-threaded
-    // decoding is fast enough for on-demand previews and avoids that.
-    dec->thread_count = 1;
+    // seek the injected SPS/PPS only reach the main context. Random access
+    // decoding therefore stays single-threaded; sequential passes opt in
+    // through DecodeOptions::threaded.
+    dec->thread_count = threaded_requested_ ? 0 : 1;  // 0 = one per core
+    dec->thread_type = FF_THREAD_FRAME;
     dec->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
     if (annexb_packets && !extradata_annexb.empty()) {
       av_freep(&dec->extradata);
@@ -273,7 +279,8 @@ struct MediaFile::Impl {
     return ret;
   }
 
-  bool convert(AVFrame* frame, DecodedFrame& out, std::string& error) {
+  bool convert(AVFrame* frame, DecodedFrame& out, bool want_bgra,
+               std::string& error) {
     out = DecodedFrame();
     out.width = frame->width;
     out.height = frame->height;
@@ -352,6 +359,8 @@ struct MediaFile::Impl {
       out.strides.push_back(row_bytes);
     }
 
+    if (!want_bgra) return true;
+
     sws = sws_getCachedContext(sws, out.width, out.height, format, out.width,
                                out.height, AV_PIX_FMT_BGRA, SWS_BILINEAR,
                                nullptr, nullptr, nullptr);
@@ -383,7 +392,7 @@ struct MediaFile::Impl {
   bool convert(AVFrame* frame, std::vector<uint8_t>& bgra, int& width,
                int& height, std::string& error) {
     DecodedFrame out;
-    if (!convert(frame, out, error)) return false;
+    if (!convert(frame, out, true, error)) return false;
     bgra = std::move(out.bgra);
     width = out.width;
     height = out.height;
@@ -636,7 +645,7 @@ void MediaFile::applyTiming(Stream& stream) const {
 }
 
 bool MediaFile::decodePacketFrame(int packet_index, DecodedFrame& out,
-                                  std::string& error) {
+                                  std::string& error, bool want_bgra) {
   if (!impl_->fmt || !impl_->extracted) {
     error = "demux the stream before decoding";
     return false;
@@ -677,7 +686,7 @@ bool MediaFile::decodePacketFrame(int packet_index, DecodedFrame& out,
       if (ret < 0 && ret != AVERROR(EAGAIN)) continue;
       while (avcodec_receive_frame(impl_->dec, frame) == 0) {
         if (!converted && video_packets >= kf + 1) {
-          if (!impl_->convert(frame, out, error)) {
+          if (!impl_->convert(frame, out, want_bgra, error)) {
             av_frame_free(&frame);
             av_packet_free(&pkt);
             return false;
@@ -692,7 +701,7 @@ bool MediaFile::decodePacketFrame(int packet_index, DecodedFrame& out,
       avcodec_send_packet(impl_->dec, nullptr);
       while (avcodec_receive_frame(impl_->dec, frame) == 0) {
         if (!converted) {
-          if (!impl_->convert(frame, out, error)) {
+          if (!impl_->convert(frame, out, want_bgra, error)) {
             av_frame_free(&frame);
             av_packet_free(&pkt);
             return false;
@@ -757,7 +766,7 @@ bool MediaFile::decodePacketFrame(int packet_index, DecodedFrame& out,
                    static_cast<long long>(fts), static_cast<long long>(fdts),
                    static_cast<long long>(target.pos));
     if (!match) return false;
-    if (!impl_->convert(f, out, error)) return false;
+    if (!impl_->convert(f, out, want_bgra, error)) return false;
     return true;
   };
 
@@ -827,7 +836,7 @@ bool MediaFile::decodePacket(int packet_index, std::vector<uint8_t>& bgra,
 
 bool MediaFile::decodeRawFrame(const Stream& stream, int frame_index,
                                DecodedFrame& out, bool& keyframe_only,
-                               std::string& error) {
+                               std::string& error, bool want_bgra) {
   keyframe_only = false;
   if (!impl_->ensureDecoder(error)) return false;
   const FrameInfo& target = stream.frames()[static_cast<size_t>(frame_index)];
@@ -863,7 +872,7 @@ bool MediaFile::decodeRawFrame(const Stream& stream, int frame_index,
   auto receive = [&]() -> bool {
     while (avcodec_receive_frame(impl_->dec, frame) == 0) {
       if (output_index == target_position) {
-        if (!impl_->convert(frame, out, error)) {
+        if (!impl_->convert(frame, out, want_bgra, error)) {
           av_frame_unref(frame);
           return false;
         }
@@ -907,7 +916,7 @@ bool MediaFile::decodeRawFrame(const Stream& stream, int frame_index,
 
 bool MediaFile::decodeFrameAt(const Stream& stream, int frame_index,
                               DecodedFrame& frame, bool& keyframe_only,
-                              std::string& error) {
+                              std::string& error, bool want_bgra) {
   keyframe_only = false;
   if (frame_index < 0 ||
       frame_index >= static_cast<int>(stream.frames().size())) {
@@ -924,14 +933,204 @@ bool MediaFile::decodeFrameAt(const Stream& stream, int frame_index,
   const ColourDescription colour = stream.colourDescription();
   bool ok = false;
   if (!p.has_pts && !p.has_dts)
-    ok = decodeRawFrame(stream, frame_index, frame, keyframe_only, error);
+    ok = decodeRawFrame(stream, frame_index, frame, keyframe_only, error,
+                        want_bgra);
   else
-    ok = decodePacketFrame(f.packet_index, frame, error);
+    ok = decodePacketFrame(f.packet_index, frame, error, want_bgra);
   if (ok) {
     frame.matrix = colour.matrix;
     frame.full_range = stream.videoFullRange();
   }
   return ok;
+}
+
+bool MediaFile::decodeFrames(const Stream& stream, int first, int last,
+                             bool want_bgra, const DecodeSink& sink,
+                             std::string& error, const DecodeOptions& options) {
+  const auto& frames = stream.frames();
+  if (first < 0 || last < first || last > static_cast<int>(frames.size())) {
+    error = "frame range out of bounds";
+    return false;
+  }
+  if (first == last) return true;
+  if (!impl_->fmt || !impl_->extracted) {
+    error = "demux the stream before decoding";
+    return false;
+  }
+
+  // Start at the GOP head so inter-picture references are available. Frames
+  // before `first` are decoded only to reach the requested range.
+  int start_frame = frames[static_cast<size_t>(first)].gop_start >= 0
+                        ? frames[static_cast<size_t>(first)].gop_start
+                        : first;
+  if (start_frame >= static_cast<int>(frames.size())) start_frame = 0;
+  int start_packet = frames[static_cast<size_t>(start_frame)].packet_index;
+  if (start_packet < 0) {
+    // No mapping for the GOP head: decode from the file start instead, where
+    // the display order still begins with the first parsed frame.
+    start_frame = 0;
+    start_packet = frames[0].packet_index;
+  }
+  if (start_packet < 0 ||
+      start_packet >= static_cast<int>(impl_->packets.size()))
+    start_packet = 0;
+  // Threading is decided when the decoder is created. Only a pass that starts
+  // at the head of the file may use it: after a seek the parameter sets are
+  // re-injected into the main context only.
+  const bool from_start = start_frame == 0 && start_packet == 0;
+  if (options.threaded && from_start && !impl_->dec) {
+    impl_->threaded_requested_ = true;
+    if (!impl_->ensureDecoder(error)) {
+      impl_->threaded_requested_ = false;
+      return false;
+    }
+  } else if (!impl_->ensureDecoder(error)) {
+    return false;
+  }
+  const FrameInfo& start_info = frames[static_cast<size_t>(start_frame)];
+  const MediaPacket& start_media_packet =
+      impl_->packets[static_cast<size_t>(start_packet)];
+  const bool timing = start_media_packet.has_pts || start_media_packet.has_dts;
+
+  std::unordered_map<int64_t, int> by_pts;
+  std::unordered_map<int64_t, int> by_dts;
+  std::vector<int> by_display;
+  if (timing) {
+    for (int i = 0; i < static_cast<int>(frames.size()); i++) {
+      const FrameInfo& f = frames[static_cast<size_t>(i)];
+      if (f.packet_index < 0 ||
+          f.packet_index >= static_cast<int>(impl_->packets.size()))
+        continue;
+      const MediaPacket& p =
+          impl_->packets[static_cast<size_t>(f.packet_index)];
+      if (p.has_pts) by_pts.emplace(p.pts, i);
+      if (p.has_dts) by_dts.emplace(p.dts, i);
+    }
+  } else {
+    by_display.assign(frames.size(), -1);
+    for (int i = 0; i < static_cast<int>(frames.size()); i++) {
+      const int display = frames[static_cast<size_t>(i)].display_index;
+      if (display >= 0 && display < static_cast<int>(frames.size()))
+        by_display[static_cast<size_t>(display)] = i;
+    }
+  }
+  int next_display = start_info.display_index;
+  if (!timing && (next_display < 0 ||
+                  next_display >= static_cast<int>(by_display.size()))) {
+    error = "stream has no display order for sequential decoding";
+    return false;
+  }
+
+  const int64_t seek_ts = start_media_packet.has_dts ? start_media_packet.dts
+                                                     : start_media_packet.pts;
+  int skip_packets = 0;
+  bool seeked = false;
+  if (timing && start_frame > 0) seeked = impl_->seekToTimestamp(seek_ts);
+  if (!seeked) {
+    if (!impl_->seekToStart()) {
+      error = "cannot rewind the stream for decoding";
+      return false;
+    }
+    skip_packets = start_packet;
+  }
+  impl_->pending_ps = impl_->annexb_packets && !impl_->extradata_annexb.empty();
+
+  std::map<int, DecodedFrame> pending;
+  int next_needed = first;
+  bool stopped = false;
+  bool failed = false;
+
+  auto deliver = [&](int index, DecodedFrame&& frame) {
+    pending.emplace(index, std::move(frame));
+    while (!stopped) {
+      auto it = pending.find(next_needed);
+      if (it == pending.end()) break;
+      if (!sink(next_needed, it->second)) {
+        stopped = true;
+        break;
+      }
+      pending.erase(it);
+      next_needed++;
+      if (next_needed >= last) stopped = true;
+    }
+  };
+
+  auto handleFrame = [&](AVFrame* decoded) {
+    if (options.cancel && options.cancel()) {
+      stopped = true;
+      return;
+    }
+    int index = -1;
+    if (timing) {
+      int64_t ts = decoded->best_effort_timestamp;
+      if (ts == AV_NOPTS_VALUE) ts = decoded->pts;
+      auto it = by_pts.find(ts);
+      if (it != by_pts.end()) {
+        index = it->second;
+      } else {
+        auto dit = by_dts.find(decoded->pkt_dts);
+        if (dit != by_dts.end()) index = dit->second;
+      }
+    } else {
+      if (next_display >= static_cast<int>(by_display.size())) return;
+      index = by_display[static_cast<size_t>(next_display++)];
+    }
+    if (index < first || index >= last) return;
+    if (options.display_order && options.first_display > 0) {
+      const int display = frames[static_cast<size_t>(index)].display_index;
+      if (display >= 0 && display < options.first_display) return;
+    }
+    DecodedFrame out;
+    if (!impl_->convert(decoded, out, want_bgra, error)) {
+      failed = true;
+      return;
+    }
+    if (options.display_order) {
+      if (!sink(index, out)) stopped = true;
+      return;
+    }
+    deliver(index, std::move(out));
+  };
+
+  AVPacket* pkt = av_packet_alloc();
+  AVFrame* frame = av_frame_alloc();
+  if (!pkt || !frame) {
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    error = "cannot allocate decoder buffers";
+    return false;
+  }
+  int video_packets = 0;
+  while (!stopped && !failed && av_read_frame(impl_->fmt, pkt) >= 0) {
+    if (pkt->stream_index != impl_->stream) {
+      av_packet_unref(pkt);
+      continue;
+    }
+    video_packets++;
+    if (video_packets <= skip_packets) {
+      av_packet_unref(pkt);
+      continue;
+    }
+    int ret = impl_->sendPacket(pkt, error);
+    av_packet_unref(pkt);
+    if (ret < 0 && ret != AVERROR(EAGAIN)) continue;
+    while (!stopped && !failed &&
+           avcodec_receive_frame(impl_->dec, frame) == 0) {
+      handleFrame(frame);
+      av_frame_unref(frame);
+    }
+  }
+  if (!stopped && !failed) {
+    avcodec_send_packet(impl_->dec, nullptr);
+    while (avcodec_receive_frame(impl_->dec, frame) == 0) {
+      handleFrame(frame);
+      av_frame_unref(frame);
+      if (stopped || failed) break;
+    }
+  }
+  av_packet_free(&pkt);
+  av_frame_free(&frame);
+  return !failed;
 }
 
 bool MediaFile::decodeThumbnailAt(const Stream& stream, int frame_index,
@@ -940,25 +1139,79 @@ bool MediaFile::decodeThumbnailAt(const Stream& stream, int frame_index,
                                   std::string& error) {
   DecodedFrame frame;
   bool keyframe_only = false;
-  if (!decodeFrameAt(stream, frame_index, frame, keyframe_only, error))
+  if (!decodeFrameAt(stream, frame_index, frame, keyframe_only, error, false))
     return false;
-  if (frame.bgra.empty() || width <= 0 || height <= 0) {
-    error = "no decoded image for thumbnail";
+  return makeThumbnail(frame, width, height, bgra, error);
+}
+
+bool MediaFile::makeThumbnail(const DecodedFrame& frame, int width, int height,
+                              std::vector<uint8_t>& bgra, std::string& error) {
+  if (width <= 0 || height <= 0 || frame.width <= 0 || frame.height <= 0) {
+    error = "invalid thumbnail dimensions";
+    return false;
+  }
+  AVPixelFormat source_format = AV_PIX_FMT_NONE;
+  switch (frame.layout) {
+    case YuvLayout::I420:
+      source_format = AV_PIX_FMT_YUV420P;
+      break;
+    case YuvLayout::I422:
+      source_format = AV_PIX_FMT_YUV422P;
+      break;
+    case YuvLayout::I444:
+      source_format = AV_PIX_FMT_YUV444P;
+      break;
+    case YuvLayout::P010:
+      source_format = AV_PIX_FMT_YUV420P10LE;
+      break;
+    case YuvLayout::P210:
+      source_format = AV_PIX_FMT_YUV422P10LE;
+      break;
+    case YuvLayout::P012:
+      source_format = AV_PIX_FMT_YUV420P12LE;
+      break;
+    case YuvLayout::P212:
+      source_format = AV_PIX_FMT_YUV422P12LE;
+      break;
+    default:
+      break;
+  }
+  const uint8_t* source[4] = {};
+  int source_stride[4] = {};
+  const uint8_t* pixels = nullptr;
+  int pixels_stride = 0;
+  if (source_format != AV_PIX_FMT_NONE && frame.planes.size() >= 3) {
+    for (int p = 0; p < 3; p++) {
+      source[p] = frame.planes[static_cast<size_t>(p)].data();
+      source_stride[p] = frame.strides[static_cast<size_t>(p)];
+    }
+  } else if (!frame.bgra.empty()) {
+    pixels = frame.bgra.data();
+    pixels_stride = frame.width * 4;
+  } else {
+    error = "unsupported thumbnail source format";
     return false;
   }
   SwsContext* ctx = sws_getCachedContext(
-      nullptr, frame.width, frame.height, AV_PIX_FMT_BGRA, width, height,
-      AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+      nullptr, frame.width, frame.height,
+      source_format != AV_PIX_FMT_NONE ? source_format : AV_PIX_FMT_BGRA, width,
+      height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
   if (!ctx) {
     error = "cannot scale thumbnail";
     return false;
   }
   bgra.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
-  uint8_t* dst[4] = {bgra.data(), nullptr, nullptr, nullptr};
-  int dst_stride[4] = {width * 4, 0, 0, 0};
-  const uint8_t* src[4] = {frame.bgra.data(), nullptr, nullptr, nullptr};
-  int src_stride[4] = {frame.width * 4, 0, 0, 0};
-  sws_scale(ctx, src, src_stride, 0, frame.height, dst, dst_stride);
+  uint8_t* destination[4] = {bgra.data(), nullptr, nullptr, nullptr};
+  int destination_stride[4] = {width * 4, 0, 0, 0};
+  if (pixels) {
+    const uint8_t* source_bgra[4] = {pixels, nullptr, nullptr, nullptr};
+    int source_bgra_stride[4] = {pixels_stride, 0, 0, 0};
+    sws_scale(ctx, source_bgra, source_bgra_stride, 0, frame.height,
+              destination, destination_stride);
+  } else {
+    sws_scale(ctx, source, source_stride, 0, frame.height, destination,
+              destination_stride);
+  }
   sws_freeContext(ctx);
   return true;
 }

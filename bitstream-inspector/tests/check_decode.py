@@ -165,6 +165,57 @@ def check_yuv_export(mtest, ffmpeg, vectors):
     return errors
 
 
+def check_range_streaming(mtest, vectors):
+    """A streaming --range export must match per-frame --frame decodes.
+
+    This covers B-frame display/decode reordering for both a raw elementary
+    stream (no timestamps) and a timed MP4 container.
+    """
+    targets = (("h264_b.h264", 5, 12), ("h264_bf0.mp4", 3, 10))
+    errors = []
+    for name, first, last in targets:
+        path = os.path.join(vectors, name)
+        streamed = os.path.join(vectors, name + ".stream.yuv")
+        proc = run([mtest, path, "--range", f"{first}:{last}", "--yuv",
+                    streamed], check=False)
+        if proc.returncode != 0:
+            errors.append(f"{name}: streaming range export failed")
+            continue
+        expected = bytearray()
+        for index in range(first, last):
+            piece = os.path.join(vectors, f"{name}.frame{index}.yuv")
+            proc = run([mtest, path, "--frame", str(index), "--yuv", piece],
+                       check=False)
+            if proc.returncode != 0:
+                errors.append(f"{name}: per-frame decode {index} failed")
+                break
+            expected += open(piece, "rb").read()
+        else:
+            if open(streamed, "rb").read() != expected:
+                errors.append(f"{name}: streaming range differs from "
+                              f"per-frame decodes")
+    return errors
+
+
+def check_display_order(mtest, ffmpeg, vectors):
+    """Display-order export must match ffmpeg's rawvideo sequence."""
+    errors = []
+    for name in ("h264_b.h264", "h265_b.h265"):
+        path = os.path.join(vectors, name)
+        ours = os.path.join(vectors, name + ".display.yuv")
+        ref = os.path.join(vectors, name + ".display.ref.yuv")
+        proc = run([mtest, path, "--yuv", ours, "--display-order"],
+                   check=False)
+        if proc.returncode != 0:
+            errors.append(f"{name}: display-order export failed")
+            continue
+        run([ffmpeg, "-v", "error", "-y", "-i", path, "-f", "rawvideo",
+             "-pix_fmt", "yuv420p", ref])
+        if open(ours, "rb").read() != open(ref, "rb").read():
+            errors.append(f"{name}: display-order output differs from ffmpeg")
+    return errors
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ffmpeg", default="ffmpeg")
@@ -193,6 +244,16 @@ def main():
     print(f"raw YUV export: {'ok' if not yuv_errors else 'FAILED'}")
     errors.extend(yuv_errors)
     failures.extend(errors)
+    stream_errors = check_range_streaming(args.mtest, args.vectors)
+    print(f"streaming range decode: {'ok' if not stream_errors else 'FAILED'}")
+    for error in stream_errors:
+        print("  " + error)
+    failures.extend(stream_errors)
+    order_errors = check_display_order(args.mtest, args.ffmpeg, args.vectors)
+    print(f"display-order decode: {'ok' if not order_errors else 'FAILED'}")
+    for error in order_errors:
+        print("  " + error)
+    failures.extend(order_errors)
     for error in errors:
         print("  " + error)
     if args.expected_out:
