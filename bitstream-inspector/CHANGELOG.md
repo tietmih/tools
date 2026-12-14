@@ -6,6 +6,51 @@ All notable changes to Bitstream Inspector. The tool is versioned and released
 independently from the rest of the repository. Tags use the form
 `bitstream-inspector-v<version>`.
 
+## [0.5.1] - 2026-12-14
+
+### Added
+
+- Playback: play/pause, a seek timeline, 0.25x-4x speed, looping and
+  single-frame stepping while playing. A paused session keeps the decoder
+  positioned, and an idle prefetch starts decoding the current GOP so
+  resuming is immediate.
+- Video view: mouse-wheel zoom anchored at the cursor, drag panning,
+  fullscreen (F11, double-click or Esc), a probe crosshair and a 6x magnifier,
+  with a zoom percentage and the existing Y/Cb/Cr probe.
+- Chart: mouse-wheel x-axis zoom, drag panning, double-click reset, a visible
+  frame-range label, and a hover/click floating info panel with a hover line.
+- Thumbnail strip: requests are batched per GOP and decoded once per group;
+  thumbnails are scaled directly from the native YUV planes.
+- Preview frame cache: recently decoded frames around the selection are kept
+  (128 MiB budget) so stepping through the frame list does not decode the GOP
+  again.
+
+### Changed
+
+- Quality analysis and `--range` exports decode the stream once instead of
+  seeking back to the GOP head for every frame (1080p 120-frame long GOP:
+  quality 31.3s -> 1.5s, range 25.5s -> 0.7s).
+- SSIM/MSE/MSAD hot loops use integer accumulators and a single block buffer.
+- Sequential playback passes use FFmpeg frame threading; pacing uses a
+  high-resolution waitable timer and compensates for decode time.
+- The video view uses an off-screen buffer and only repaints the probe strip
+  for probe updates, removing cursor-move flicker.
+
+### Fixed
+
+- The preview worker decoded every frame twice; it now decodes once.
+- A paused playback session could resume from the old position after a
+  timeline seek.
+- `mtest --range` and display-order exports are covered by new byte-exact
+  regression checks.
+
+### Known limitations
+
+- Playback and chart zoom are decode-bound on high-resolution streams;
+  2x/4x may run below the requested rate.
+- The preview cache keeps a window (about 11 frames at 1080p, fewer at 4K);
+  stepping beyond it decodes the GOP again.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added
