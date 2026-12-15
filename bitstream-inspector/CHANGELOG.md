@@ -6,6 +6,53 @@ All notable changes to Bitstream Inspector. The tool is versioned and released
 independently from the rest of the repository. Tags use the form
 `bitstream-inspector-v<version>`.
 
+## [0.5.2] - 2026-12-15
+
+### Added
+
+- Structured frame filter panel: frame-type checkboxes (I/P/B/IDR/IRAP),
+  bookmark-only, NAL type, QP range and minimum frame size; changes apply
+  immediately or on demand.
+- Global search (`Ctrl+F`, `F3`/`Shift+F3`) over frame fields and NAL/SEI
+  text, including `field=value` terms (`poc=`, `qp=`, `type=`, `size=`,
+  `disp=`, `offset=`, `refs=`, `bookmarked=`, `>`/`<` comparisons) and plain
+  text such as `hdr10plus`, `sei`, `mdcv`.
+- Quick jump to POC or display index, plus `first`/`last` in the go-to box.
+- Frame bookmarks with notes and CSV export of bookmarked frames, and
+  bookmark-only filtering.
+- Recent-files menu (10 entries) and "Resume Last Session" restoring the last
+  file and frame.
+- Freeze frame (`F4`) and 50% frozen-frame overlay for frame comparison.
+- Probe marker pins stored per frame, probe snapping to macroblock/CTU
+  boundaries with the active block outline, and copyable probe/marker text.
+- Per-slice QP map: QP heat map overlay on the video view with min-max legend,
+  and slice/CTU coverage statistics in the status bar.
+- Dependency graph tab: current GOP laid out in display order with L0/L1
+  reference arrows and missing-reference highlighting; click a node to select
+  the frame.
+- Chart anomaly markers: ±2σ spike/dip thresholds and oversized I frames,
+  with counts in the footer and anomaly notes in the tooltip.
+- Timeline view replacing the trackbar: keyframe ticks, A-B range band,
+  hover/drag popup with frame info and thumbnail, click or drag to seek.
+- Workspace presets: named layouts saved in settings, switch/save/new/reset
+  from the Workspace menu.
+- Dark theme (`Ctrl+D`) and independent UI font scaling (75%–200%,
+  `Ctrl+=`/`Ctrl+-`/`Ctrl+9`).
+- Status bar split into three columns: file/filter/notes, frame/reference
+  info, and NAL/bookmark/A-B/freeze/marker status.
+
+### Changed
+
+- Language switching, theme changes and font scaling reapply to all views and
+  controls immediately.
+
+### Fixed
+
+- Frame list row addressing stays consistent when filtered (rows map to real
+  frame indices for selection, chart and timeline).
+- New dependency graph and timeline views repaint correctly under
+  `WM_PRINTCLIENT` and custom tooltips are not clipped by the host control.
+
 ## [0.5.1] - 2026-12-14
 
 ### Added
