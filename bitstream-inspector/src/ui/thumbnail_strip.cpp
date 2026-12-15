@@ -110,6 +110,12 @@ void ThumbnailStrip::invalidate() {
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+const ThumbnailStrip::Thumb* ThumbnailStrip::thumbnail(int frame_index) const {
+  auto it = thumbs_.find(frame_index);
+  if (it == thumbs_.end() || it->second.bgra.empty()) return nullptr;
+  return &it->second;
+}
+
 void ThumbnailStrip::updateScroll() {
   if (!hwnd_) return;
   RECT rc;
@@ -129,7 +135,8 @@ void ThumbnailStrip::updateScroll() {
 }
 
 void ThumbnailStrip::paintTo(HDC dc, const RECT& rc) {
-  HBRUSH background = CreateSolidBrush(RGB(24, 24, 24));
+  HBRUSH background =
+      CreateSolidBrush(theme().dark ? RGB(20, 20, 22) : RGB(24, 24, 24));
   FillRect(dc, &rc, background);
   DeleteObject(background);
   if (!stream_ || stream_->frames().empty()) return;
@@ -165,11 +172,11 @@ void ThumbnailStrip::paintTo(HDC dc, const RECT& rc) {
                     it->second.height, it->second.bgra.data(), &info,
                     DIB_RGB_COLORS, SRCCOPY);
     } else {
-      HBRUSH placeholder = CreateSolidBrush(RGB(52, 52, 52));
+      HBRUSH placeholder = CreateSolidBrush(theme().panel);
       FillRect(dc, &box, placeholder);
       DeleteObject(placeholder);
       SetBkMode(dc, TRANSPARENT);
-      SetTextColor(dc, RGB(160, 160, 160));
+      SetTextColor(dc, theme().text_dim);
       SelectObject(dc, uiFont());
       std::wstring index = L"#" + std::to_wstring(frame_index);
       DrawTextW(dc, index.c_str(), -1, &box,

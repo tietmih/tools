@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #include "ui/lang.h"
 #include "ui/ui_util.h"
@@ -83,6 +84,85 @@ void VideoView::clear(const std::wstring& message) {
   last_mouse_y_ = -1;
   buffer_valid_ = false;
   paintNow();
+}
+
+void VideoView::setMarkers(std::vector<Marker> markers) {
+  markers_ = std::move(markers);
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::setAnnotation(const std::wstring& text) {
+  if (annotation_ == text) return;
+  annotation_ = text;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::setSnapGrid(int grid_w, int grid_h) {
+  snap_w_ = std::max(1, grid_w);
+  snap_h_ = std::max(1, grid_h);
+  refreshProbe();
+  paintNow();
+}
+
+void VideoView::setSnapping(bool on) {
+  if (snapping_ == on) return;
+  snapping_ = on;
+  refreshProbe();
+  paintNow();
+}
+
+void VideoView::setGhostImage(const ImageData& image) {
+  ghost_ = image;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::setGhostEnabled(bool on) {
+  if (ghost_enabled_ == on) return;
+  ghost_enabled_ = on;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::clearGhost() {
+  ghost_ = ImageData();
+  ghost_enabled_ = false;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+void VideoView::setQpHeatmap(std::vector<int> block_qp, int columns, int rows,
+                             int qp_min, int qp_max, bool enabled) {
+  qp_map_ = std::move(block_qp);
+  qp_columns_ = columns;
+  qp_rows_ = rows;
+  qp_min_ = qp_min;
+  qp_max_ = qp_max;
+  qp_enabled_ = enabled;
+  buffer_valid_ = false;
+  paintNow();
+}
+
+std::wstring VideoView::probeText() const {
+  if (!probe_.valid) return std::wstring();
+  wchar_t text[256];
+  swprintf(text, 256, L"X %d  Y %d    Y %d  Cb %d  Cr %d    R %d  G %d  B %d",
+           probe_.x, probe_.y, probe_.y_value, probe_.cb, probe_.cr, probe_.r,
+           probe_.g, probe_.b);
+  return text;
+}
+
+std::wstring VideoView::markerText() const {
+  std::wstring text;
+  for (const Marker& marker : markers_) {
+    wchar_t line[128];
+    swprintf(line, 128, L"(%d, %d) %s\r\n", marker.x, marker.y,
+             marker.label.c_str());
+    text += line;
+  }
+  return text;
 }
 
 void VideoView::zoomIn() { zoomStep(1.25); }
@@ -267,6 +347,10 @@ bool VideoView::updateProbe(int client_x, int client_y) {
   int x = (client_x - image_rect_.left) * image_.width / draw_w;
   int y = (client_y - image_rect_.top) * image_.height / draw_h;
   if (x < 0 || x >= image_.width || y < 0 || y >= image_.height) return false;
+  if (snapping_ && snap_w_ > 0 && snap_h_ > 0) {
+    x = std::min(image_.width - 1, x / snap_w_ * snap_w_);
+    y = std::min(image_.height - 1, y / snap_h_ * snap_h_);
+  }
   probe_.x = x;
   probe_.y = y;
   probe_.y_value = samplePlane(0, x, y);
@@ -414,6 +498,57 @@ void VideoView::renderBase(HDC target, const RECT& rc) {
     pixels = component.data();
   }
 
+  std::vector<uint8_t> blended;
+  if (ghost_enabled_ && component_ == 0 && !ghost_.bgra.empty() &&
+      ghost_.width == image_.width && ghost_.height == image_.height &&
+      ghost_.bgra.size() == image_.bgra.size()) {
+    blended = image_.bgra;
+    for (size_t i = 0; i + 3 < blended.size(); i += 4) {
+      for (size_t c = 0; c < 3; c++) {
+        blended[i + c] =
+            static_cast<uint8_t>((blended[i + c] + ghost_.bgra[i + c] + 1) / 2);
+      }
+    }
+    pixels = blended.data();
+  }
+
+  std::vector<uint8_t> qp_pixels;
+  if (qp_enabled_ && qp_columns_ > 0 && qp_rows_ > 0 &&
+      qp_map_.size() ==
+          static_cast<size_t>(qp_columns_) * static_cast<size_t>(qp_rows_) &&
+      image_.width > 0 && image_.height > 0) {
+    const size_t bytes = static_cast<size_t>(image_.width) * image_.height * 4;
+    qp_pixels.assign(pixels, pixels + bytes);
+    const int range = std::max(1, qp_max_ - qp_min_);
+    const int alpha = 115;
+    for (int py = 0; py < image_.height; py++) {
+      const int row = py * qp_rows_ / image_.height;
+      for (int px = 0; px < image_.width; px++) {
+        const int col = px * qp_columns_ / image_.width;
+        const int qp = qp_map_[static_cast<size_t>(row) * qp_columns_ + col];
+        if (qp < 0) continue;
+        double t = static_cast<double>(qp - qp_min_) / range;
+        t = std::min(std::max(t, 0.0), 1.0);
+        uint8_t r = 0, g = 0, b = 0;
+        if (t < 0.5) {
+          g = static_cast<uint8_t>(255 * (2 * t));
+          b = static_cast<uint8_t>(255 * (1 - 2 * t));
+        } else {
+          r = static_cast<uint8_t>(255 * (2 * t - 1));
+          g = static_cast<uint8_t>(255 * (2 - 2 * t));
+        }
+        const size_t at = (static_cast<size_t>(py) * image_.width + px) * 4;
+        qp_pixels[at + 0] = static_cast<uint8_t>(
+            (qp_pixels[at + 0] * (255 - alpha) + b * alpha) / 255);
+        qp_pixels[at + 1] = static_cast<uint8_t>(
+            (qp_pixels[at + 1] * (255 - alpha) + g * alpha) / 255);
+        qp_pixels[at + 2] = static_cast<uint8_t>(
+            (qp_pixels[at + 2] * (255 - alpha) + r * alpha) / 255);
+      }
+    }
+    pixels = qp_pixels.data();
+  }
+
   SetStretchBltMode(target, HALFTONE);
   SetBrushOrgEx(target, 0, 0, nullptr);
   StretchDIBits(target, x, y, draw_w, draw_h, 0, 0, image_.width, image_.height,
@@ -443,6 +578,62 @@ void VideoView::renderBase(HDC target, const RECT& rc) {
     SelectObject(target, old);
     DeleteObject(pen);
   }
+  if (qp_enabled_) {
+    wchar_t qp_text[64];
+    swprintf(qp_text, 64, L"QP %d-%d", qp_min_, qp_max_);
+    SelectObject(target, uiFont());
+    SetBkMode(target, OPAQUE);
+    SetBkColor(target, RGB(0, 0, 0));
+    SetTextColor(target, RGB(255, 255, 255));
+    RECT qp_rc = {x + px(4), y + draw_h - px(44), x + draw_w - px(4),
+                  y + draw_h - px(24)};
+    DrawTextW(target, qp_text, -1, &qp_rc,
+              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+  }
+  drawMarkers(target);
+  if (!annotation_.empty()) {
+    SelectObject(target, uiFont());
+    SetBkMode(target, OPAQUE);
+    SetBkColor(target, RGB(0, 0, 0));
+    SetTextColor(target, RGB(120, 220, 255));
+    RECT annotation_rc = {x + px(4), y + px(24), x + draw_w - px(4),
+                          y + px(46)};
+    DrawTextW(target, annotation_.c_str(), -1, &annotation_rc,
+              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+  }
+}
+
+void VideoView::drawMarkers(HDC target) {
+  if (markers_.empty() || image_.width <= 0 || image_.height <= 0) return;
+  const int draw_w = image_rect_.right - image_rect_.left;
+  const int draw_h = image_rect_.bottom - image_rect_.top;
+  if (draw_w <= 0 || draw_h <= 0) return;
+  SaveDC(target);
+  IntersectClipRect(target, image_rect_.left, image_rect_.top,
+                    image_rect_.right, image_rect_.bottom);
+  HPEN pen = CreatePen(PS_SOLID, 1, RGB(90, 230, 255));
+  HGDIOBJ old_pen = SelectObject(target, pen);
+  HGDIOBJ old_brush = SelectObject(target, GetStockObject(NULL_BRUSH));
+  const int radius = px(6);
+  SelectObject(target, uiFont());
+  SetBkMode(target, OPAQUE);
+  SetBkColor(target, RGB(0, 60, 80));
+  SetTextColor(target, RGB(200, 255, 255));
+  for (const Marker& marker : markers_) {
+    const int cx = image_rect_.left + marker.x * draw_w / image_.width;
+    const int cy = image_rect_.top + marker.y * draw_h / image_.height;
+    Ellipse(target, cx - radius, cy - radius, cx + radius, cy + radius);
+    if (!marker.label.empty()) {
+      RECT label_rc = {cx + radius + px(2), cy - px(8), cx + px(160),
+                       cy + px(10)};
+      DrawTextW(target, marker.label.c_str(), -1, &label_rc,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+  }
+  SelectObject(target, old_brush);
+  SelectObject(target, old_pen);
+  DeleteObject(pen);
+  RestoreDC(target, -1);
 }
 
 void VideoView::paintTo(HDC target, const RECT& paint) {
@@ -624,6 +815,20 @@ void VideoView::drawProbeOverlay(HDC target) {
     y1 = std::max(y1, y0 + 1);
     HGDIOBJ brush = SelectObject(target, GetStockObject(NULL_BRUSH));
     Rectangle(target, x0, y0, x1 + 1, y1 + 1);
+    if (snapping_) {
+      const int bx0 = image_rect_.left + probe_.x * draw_w / image_.width;
+      const int bx1 =
+          image_rect_.left +
+          std::min(probe_.x + snap_w_, image_.width) * draw_w / image_.width;
+      const int by0 = image_rect_.top + probe_.y * draw_h / image_.height;
+      const int by1 =
+          image_rect_.top +
+          std::min(probe_.y + snap_h_, image_.height) * draw_h / image_.height;
+      HPEN block_pen = CreatePen(PS_DOT, 1, RGB(90, 230, 255));
+      SelectObject(target, block_pen);
+      Rectangle(target, bx0, by0, bx1 + 1, by1 + 1);
+      DeleteObject(block_pen);
+    }
     SelectObject(target, brush);
     SelectObject(target, old);
     DeleteObject(shadow);
@@ -774,6 +979,36 @@ LRESULT VideoView::handle(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_LBUTTONDBLCLK:
       PostMessageW(GetParent(hwnd), WM_APP_VIDEO_TOGGLE_FULLSCREEN, 0, 0);
       return 0;
+    case WM_RBUTTONUP: {
+      const int x = static_cast<short>(LOWORD(lparam));
+      const int y = static_cast<short>(HIWORD(lparam));
+      SetFocus(hwnd);
+      if (updateProbe(x, y))
+        PostMessageW(GetParent(hwnd), WM_APP_VIDEO_ADD_MARKER, 0, 0);
+      return 0;
+    }
+    case WM_CHAR:
+      if (wparam == 3) {  // Ctrl+C (WM_CHAR delivers the control code)
+        std::wstring text = probeText();
+        const std::wstring marks = markerText();
+        if (!marks.empty()) text += L"\r\n" + marks;
+        if (!text.empty() && OpenClipboard(hwnd)) {
+          EmptyClipboard();
+          const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+          HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+          if (data) {
+            void* target = GlobalLock(data);
+            if (target) {
+              memcpy(target, text.c_str(), bytes);
+              GlobalUnlock(data);
+              SetClipboardData(CF_UNICODETEXT, data);
+            }
+          }
+          CloseClipboard();
+        }
+        return 0;
+      }
+      break;
     case WM_CAPTURECHANGED:
       dragging_ = false;
       return 0;

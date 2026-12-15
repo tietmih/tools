@@ -36,6 +36,23 @@ struct OverlayLine {
   int y2 = 0;
 };
 
+// Per-slice QP map and coverage for one picture. block_qp holds one entry per
+// macroblock/CTB in raster order; -1 marks a block no slice claims.
+struct SliceCoverage {
+  bool valid = false;
+  int slices = 0;
+  int block_w = 0;
+  int block_h = 0;
+  int columns = 0;
+  int rows = 0;
+  int total = 0;
+  int covered = 0;
+  int covered_rows = 0;
+  int holes = 0;
+  int out_of_range = 0;
+  std::vector<int> block_qp;
+};
+
 struct BitAllocation {
   uint64_t parameter_sets = 0;
   uint64_t sei = 0;
@@ -84,6 +101,8 @@ struct FrameInfo {
   BitAllocation bits;
   Hdr10PlusFrame hdr10plus;
   std::vector<int> slice_addresses;
+  std::vector<int> slice_qps;  // derived QP per slice, parallel to
+                               // slice_addresses
   // Filled in when the stream came from a container (or a demuxer with timing).
   int64_t pts = 0;
   int64_t dts = 0;
@@ -145,6 +164,7 @@ class Stream {
   std::string bitAllocationCsv() const;
   double windowBitrate(int start_frame, int end_frame) const;
   std::vector<OverlayLine> sliceOverlay(int frame_index) const;
+  SliceCoverage sliceCoverage(int frame_index) const;
 
   std::string streamSummary() const;
   double fps() const;

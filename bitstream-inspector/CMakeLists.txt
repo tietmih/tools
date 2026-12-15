@@ -137,6 +137,8 @@ if(WIN32)
         src/ui/syntax_tree.cpp
         src/ui/thumbnail_strip.cpp
         src/ui/refs_view.cpp
+        src/ui/deps_view.cpp
+        src/ui/timeline_view.cpp
         src/ui/yuv_viewer.cpp
         src/ui/hex_view.cpp
         src/ui/video_view.cpp

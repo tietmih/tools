@@ -25,6 +25,8 @@ class ChartView {
   void invalidate();
   // Restores the full stream range (mouse double-click also does this).
   void resetZoom();
+  void setAnomalyMarkers(bool on);
+  bool anomalyMarkers() const { return anomalies_; }
 
  private:
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam,
@@ -43,6 +45,10 @@ class ChartView {
   void setView(int first, int span);
   int frameAtX(int x, int left, int width) const;
   int xForFrame(int frame, int left, int width) const;
+  void ensureAnomalies() const;
+  void drawAnomalyOverlay(HDC dc, const RECT& rc, bool bits, int max_value,
+                          int plot_left, int plot_right, int plot_top,
+                          int plot_bottom) const;
   void zoomAt(int x, int notches, const RECT& rc);
   void ensureSelectedVisible();
 
@@ -64,6 +70,18 @@ class ChartView {
   int drag_start_x_ = 0;
   int drag_view_first_ = 0;
   int drag_view_span_ = 0;
+  struct AnomalyStats {
+    bool valid = false;
+    double mean = 0.0;
+    double sigma = 0.0;
+    std::vector<uint8_t> flags;  // bit 0 spike, bit 1 dip, bit 2 large I
+    int spikes = 0;
+    int dips = 0;
+    int large_i = 0;
+  };
+  mutable AnomalyStats anomaly_cache_;
+  mutable int anomaly_mode_ = -1;
+  bool anomalies_ = false;
 };
 
 }  // namespace ui

@@ -179,7 +179,11 @@ void HexView::paintTo(HDC target, const RECT& rc) {
   HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1, (int)rc.right),
                                           std::max(1, (int)rc.bottom));
   HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
-  FillRect(dc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+  {
+    HBRUSH bg_brush = CreateSolidBrush(theme().window);
+    FillRect(dc, &rc, bg_brush);
+    DeleteObject(bg_brush);
+  }
   SetBkMode(dc, TRANSPARENT);
 
   int char_w = 1, line_h = 20, bpl = 16;
@@ -188,7 +192,7 @@ void HexView::paintTo(HDC target, const RECT& rc) {
 
   if (bytes_ == 0 || !data_) {
     SelectObject(dc, uiFont());
-    SetTextColor(dc, RGB(120, 120, 120));
+    SetTextColor(dc, theme().text_faint);
     RECT text_rc = rc;
     DrawTextW(dc, tr(L"No NAL selected", L"未选择 NAL"), -1, &text_rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -208,9 +212,9 @@ void HexView::paintTo(HDC target, const RECT& rc) {
   int ascii_x = hex_x + bpl * 3 * char_w + char_w;
   int right_limit = rc.right - margin;
 
-  HBRUSH hl_brush = CreateSolidBrush(RGB(196, 222, 255));
-  HBRUSH sel_brush = CreateSolidBrush(RGB(255, 233, 128));
-  HPEN sep_pen = CreatePen(PS_SOLID, 1, RGB(215, 215, 215));
+  HBRUSH hl_brush = CreateSolidBrush(theme().selection);
+  HBRUSH sel_brush = CreateSolidBrush(theme().selection_alt);
+  HPEN sep_pen = CreatePen(PS_SOLID, 1, theme().grid);
   HGDIOBJ old_pen = SelectObject(dc, sep_pen);
 
   for (int line = first; line < lines && line < first + visible + 1; line++) {
@@ -219,7 +223,7 @@ void HexView::paintTo(HDC target, const RECT& rc) {
 
     wchar_t offset[16];
     swprintf(offset, 16, L"%08X", static_cast<unsigned>(base));
-    SetTextColor(dc, RGB(130, 130, 130));
+    SetTextColor(dc, theme().text_faint);
     TextOutW(dc, offset_x, y, offset, 8);
 
     // Highlight cells first so text stays readable on top.
@@ -259,9 +263,9 @@ void HexView::paintTo(HDC target, const RECT& rc) {
       unsigned char b = data_[index];
       ascii += (b >= 32 && b < 127) ? static_cast<wchar_t>(b) : L'.';
     }
-    SetTextColor(dc, RGB(30, 30, 30));
+    SetTextColor(dc, theme().text);
     TextOutW(dc, hex_x, y, hex.c_str(), static_cast<int>(hex.size()));
-    SetTextColor(dc, RGB(90, 90, 90));
+    SetTextColor(dc, theme().text_dim);
     TextOutW(dc, ascii_x, y, ascii.c_str(), static_cast<int>(ascii.size()));
   }
 

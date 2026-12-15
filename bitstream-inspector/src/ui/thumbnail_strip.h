@@ -29,6 +29,8 @@ class ThumbnailStrip {
   void clearThumbnails();
   void setRequestHandler(std::function<void(int)> handler);
   void invalidate();
+  // Returns the cached thumbnail for a frame, if decoded.
+  const Thumb* thumbnail(int frame_index) const;
 
  private:
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wparam,

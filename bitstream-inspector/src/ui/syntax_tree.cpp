@@ -140,7 +140,7 @@ LRESULT SyntaxTree::onCustomDraw(NMTVCUSTOMDRAW* cd) {
     case CDDS_ITEMPREPAINT: {
       size_t idx = static_cast<size_t>(cd->nmcd.lItemlParam);
       if (idx < items_.size() && items_[idx].is_error)
-        cd->clrText = RGB(200, 30, 30);
+        cd->clrText = theme().error_text;
       return CDRF_NEWFONT;
     }
     default:

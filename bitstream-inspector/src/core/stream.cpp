@@ -418,6 +418,8 @@ void Stream::analyzeH264(std::string& error) {
         }
         cur.slice_count++;
         cur.slice_addresses.push_back(info.first_mb_in_slice);
+        cur.slice_qps.push_back(26 + state.pps.pic_init_qp_minus26 +
+                                info.slice_qp_delta);
         cur.slice_header_bits += info.header_bits;
         cur.byte_size = (n.payload_off + n.size) - cur.byte_offset;
         cur.nal_count++;
@@ -614,6 +616,8 @@ void Stream::analyzeH265(std::string& error) {
         }
         cur.slice_count++;
         cur.slice_addresses.push_back(info.slice_segment_address);
+        cur.slice_qps.push_back(26 + state.pps.init_qp_minus26 +
+                                info.slice_qp_delta);
         cur.slice_header_bits += info.header_bits;
         cur.byte_size = (n.payload_off + n.size) - cur.byte_offset;
         cur.nal_count++;
@@ -934,6 +938,71 @@ double Stream::windowBitrate(int start_frame, int end_frame) const {
     duration = static_cast<double>(end_frame - start_frame) / fps();
   if (duration <= 0.0) return 0.0;
   return static_cast<double>(bits) / duration;
+}
+
+SliceCoverage Stream::sliceCoverage(int frame_index) const {
+  SliceCoverage out;
+  if (frame_index < 0 || frame_index >= static_cast<int>(frames_.size()))
+    return out;
+  int block = 0;
+  int columns = 0;
+  int rows = 0;
+  if (codec_ == Codec::H264 && h264_.have_sps) {
+    block = 16;
+    columns = h264_.sps.pic_width_in_mbs_minus1 + 1;
+    rows = (h264_.sps.pic_height_in_map_units_minus1 + 1) *
+           (h264_.sps.frame_mbs_only ? 1 : 2);
+  } else if (codec_ == Codec::H265 && h265_.have_sps) {
+    block = h265_.sps.ctb_size();
+    columns = (h265_.sps.width + block - 1) / block;
+    rows = (h265_.sps.height + block - 1) / block;
+  } else {
+    return out;
+  }
+  if (block <= 0 || columns <= 0 || rows <= 0) return out;
+  out.valid = true;
+  out.block_w = block;
+  out.block_h = block;
+  out.columns = columns;
+  out.rows = rows;
+  out.total = columns * rows;
+  out.block_qp.assign(static_cast<size_t>(out.total), -1);
+  const FrameInfo& frame = frames_[static_cast<size_t>(frame_index)];
+  out.slices = frame.slice_count;
+  if (frame.slice_count <= 0) {
+    out.valid = false;
+    return out;
+  }
+  if (frame.slice_addresses.empty()) {
+    std::fill(out.block_qp.begin(), out.block_qp.end(), frame.qp);
+  } else {
+    for (size_t i = 0; i < frame.slice_addresses.size(); i++) {
+      int start = frame.slice_addresses[i];
+      const int next = i + 1 < frame.slice_addresses.size()
+                           ? frame.slice_addresses[i + 1]
+                           : out.total;
+      if (start < 0) start = 0;
+      int end = next;
+      if (end > out.total) {
+        out.out_of_range++;
+        end = out.total;
+      }
+      if (start >= out.total || end <= start) continue;
+      const int qp = i < frame.slice_qps.size() ? frame.slice_qps[i] : frame.qp;
+      for (int b = start; b < end; b++)
+        out.block_qp[static_cast<size_t>(b)] = qp;
+    }
+  }
+  for (int qp : out.block_qp)
+    if (qp >= 0) out.covered++;
+  for (int row = 0; row < out.rows; row++) {
+    bool any = false;
+    for (int col = 0; col < out.columns && !any; col++)
+      any = out.block_qp[static_cast<size_t>(row) * out.columns + col] >= 0;
+    if (any) out.covered_rows++;
+  }
+  out.holes = out.total - out.covered;
+  return out;
 }
 
 std::vector<OverlayLine> Stream::sliceOverlay(int frame_index) const {

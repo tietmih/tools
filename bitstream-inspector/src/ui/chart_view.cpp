@@ -33,7 +33,8 @@ void ChartView::create(HWND parent, HINSTANCE inst, int id) {
   wc.lpfnWndProc = &ChartView::wndProc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+  wc.hbrBackground = reinterpret_cast<HBRUSH>(
+      GetStockObject(WHITE_BRUSH));  // repainted in WM_PAINT
   wc.lpszClassName = kClassName;
   RegisterClassExW(&wc);
   hwnd_ = CreateWindowExW(
@@ -58,6 +59,8 @@ LRESULT CALLBACK ChartView::wndProc(HWND hwnd, UINT msg, WPARAM wparam,
 void ChartView::setStream(const Stream* stream) {
   stream_ = stream;
   selected_ = -1;
+  anomaly_cache_ = AnomalyStats();
+  anomaly_mode_ = -1;
   view_first_ = 0;
   view_span_ = 0;
   hover_frame_ = -1;
@@ -76,6 +79,56 @@ void ChartView::resetZoom() {
   view_span_ = 0;
   hover_frame_ = -1;
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ChartView::setAnomalyMarkers(bool on) {
+  if (anomalies_ == on) return;
+  anomalies_ = on;
+  anomaly_mode_ = -1;
+  if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ChartView::ensureAnomalies() const {
+  const int mode_id = static_cast<int>(mode_);
+  if (anomaly_cache_.valid && anomaly_mode_ == mode_id) return;
+  anomaly_cache_ = AnomalyStats();
+  anomaly_mode_ = mode_id;
+  if (!stream_ || stream_->frames().empty()) return;
+  const auto& frames = stream_->frames();
+  const bool bits = mode_ == ChartMode::Bits;
+  std::vector<double> values(frames.size());
+  double sum = 0.0;
+  for (size_t i = 0; i < frames.size(); i++) {
+    values[i] = bits ? static_cast<double>(frames[i].bits.total)
+                     : static_cast<double>(frames[i].byte_size);
+    sum += values[i];
+  }
+  const double mean = sum / static_cast<double>(frames.size());
+  double variance = 0.0;
+  for (double value : values) {
+    const double delta = value - mean;
+    variance += delta * delta;
+  }
+  const double sigma = std::sqrt(variance / static_cast<double>(frames.size()));
+  anomaly_cache_.mean = mean;
+  anomaly_cache_.sigma = sigma;
+  anomaly_cache_.flags.assign(frames.size(), 0);
+  for (size_t i = 0; i < frames.size(); i++) {
+    uint8_t flags = 0;
+    if (sigma > 0.0 && values[i] > mean + 2.0 * sigma) flags |= 1;
+    if (sigma > 0.0 && mean - 2.0 * sigma > 0.0 &&
+        values[i] < mean - 2.0 * sigma)
+      flags |= 2;
+    const FrameInfo& frame = frames[i];
+    if ((frame.idr || frame.irap || frame.picture_type == 'I') &&
+        values[i] > mean * 2.0)
+      flags |= 4;
+    anomaly_cache_.flags[i] = flags;
+    if (flags & 1) anomaly_cache_.spikes++;
+    if (flags & 2) anomaly_cache_.dips++;
+    if (flags & 4) anomaly_cache_.large_i++;
+  }
+  anomaly_cache_.valid = true;
 }
 
 int ChartView::viewFirst() const {
@@ -136,6 +189,54 @@ void ChartView::ensureSelectedVisible() {
   }
 }
 
+void ChartView::drawAnomalyOverlay(HDC dc, const RECT& rc, bool bits,
+                                   int max_value, int plot_left, int plot_right,
+                                   int plot_top, int plot_bottom) const {
+  (void)rc;
+  (void)bits;
+  if (!anomalies_) return;
+  ensureAnomalies();
+  if (!anomaly_cache_.valid || max_value <= 0) return;
+  const int height = plot_bottom - plot_top;
+  if (height <= 0) return;
+  HPEN high_pen = CreatePen(PS_DASH, 1, theme().anomaly_high);
+  HPEN low_pen = CreatePen(PS_DASH, 1, theme().anomaly_dip);
+  HGDIOBJ old_pen = SelectObject(dc, high_pen);
+  const double high = anomaly_cache_.mean + 2.0 * anomaly_cache_.sigma;
+  const double low = anomaly_cache_.mean - 2.0 * anomaly_cache_.sigma;
+  if (high > 0.0 && high <= max_value) {
+    const int y = plot_bottom - static_cast<int>(high / max_value * height);
+    MoveToEx(dc, plot_left, y, nullptr);
+    LineTo(dc, plot_right, y);
+  }
+  if (low > 0.0 && low <= max_value) {
+    SelectObject(dc, low_pen);
+    const int y = plot_bottom - static_cast<int>(low / max_value * height);
+    MoveToEx(dc, plot_left, y, nullptr);
+    LineTo(dc, plot_right, y);
+  }
+  SelectObject(dc, old_pen);
+  DeleteObject(high_pen);
+  DeleteObject(low_pen);
+  const int first = viewFirst();
+  const int span = viewSpan();
+  const int width = plot_right - plot_left;
+  for (int i = first;
+       i < first + span && i < static_cast<int>(anomaly_cache_.flags.size());
+       i++) {
+    const uint8_t flags = anomaly_cache_.flags[static_cast<size_t>(i)];
+    if (flags == 0) continue;
+    const int x = xForFrame(i, plot_left, width);
+    COLORREF color = (flags & 1)   ? theme().anomaly_high
+                     : (flags & 4) ? theme().anomaly_i
+                                   : theme().anomaly_dip;
+    HBRUSH brush = CreateSolidBrush(color);
+    RECT mark = {x - 1, plot_top, x + 2, plot_top + px(4)};
+    FillRect(dc, &mark, brush);
+    DeleteObject(brush);
+  }
+}
+
 void ChartView::zoomAt(int x, int notches, const RECT& rc) {
   if (!stream_ || stream_->frames().empty() || notches == 0) return;
   const int count = static_cast<int>(stream_->frames().size());
@@ -176,6 +277,7 @@ void ChartView::setBitWindow(int seconds) {
 
 void ChartView::setMode(ChartMode mode) {
   mode_ = mode;
+  anomaly_mode_ = -1;
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -218,12 +320,16 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
     DeleteObject(bitmap);
     DeleteDC(dc);
   };
-  FillRect(dc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+  {
+    HBRUSH bg_brush = CreateSolidBrush(theme().window);
+    FillRect(dc, &rc, bg_brush);
+    DeleteObject(bg_brush);
+  }
   SetBkMode(dc, TRANSPARENT);
 
   if (!stream_ || stream_->frames().empty()) {
     SelectObject(dc, uiFont());
-    SetTextColor(dc, RGB(130, 130, 130));
+    SetTextColor(dc, theme().text_faint);
     RECT text_rc = rc;
     DrawTextW(dc,
               tr(L"Open an H.264/H.265 Annex B elementary stream",
@@ -271,7 +377,7 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
     max_size = std::max(max_size, frames[static_cast<size_t>(i)].byte_size);
 
   // Grid.
-  HPEN grid_pen = CreatePen(PS_SOLID, 1, RGB(228, 228, 228));
+  HPEN grid_pen = CreatePen(PS_SOLID, 1, theme().grid);
   HGDIOBJ old_pen = SelectObject(dc, grid_pen);
   for (int i = 1; i < 4; i++) {
     int y = plot.bottom - height * i / 4;
@@ -282,13 +388,13 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   DeleteObject(grid_pen);
 
   HBRUSH brushes[7] = {
-      CreateSolidBrush(RGB(196, 48, 48)),    // IDR
-      CreateSolidBrush(RGB(216, 128, 32)),   // I
-      CreateSolidBrush(RGB(52, 108, 200)),   // P
-      CreateSolidBrush(RGB(46, 148, 88)),    // B
-      CreateSolidBrush(RGB(150, 150, 150)),  // other
-      CreateSolidBrush(RGB(150, 80, 170)),   // CRA
-      CreateSolidBrush(RGB(210, 90, 60)),    // BLA
+      CreateSolidBrush(theme().bar_idr),     // IDR
+      CreateSolidBrush(theme().bar_i),       // I
+      CreateSolidBrush(theme().bar_p),       // P
+      CreateSolidBrush(theme().bar_b),       // B
+      CreateSolidBrush(theme().text_faint),  // other
+      CreateSolidBrush(theme().bar_cra),     // CRA
+      CreateSolidBrush(theme().bar_bla),     // BLA
   };
   auto brush_index = [&](const FrameInfo& f) {
     if (f.idr) return 0;
@@ -340,10 +446,14 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
   }
   for (auto& brush : brushes) DeleteObject(brush);
 
+  if (anomalies_)
+    drawAnomalyOverlay(dc, rc, false, static_cast<int>(max_size), plot.left,
+                       plot.right, plot.top, plot.bottom);
+
   // Selected frame marker.
   if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
     int x = xForFrame(selected_, plot.left, width);
-    HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
+    HPEN marker = CreatePen(PS_SOLID, 2, theme().marker);
     HGDIOBJ old = SelectObject(dc, marker);
     MoveToEx(dc, x, strip_top, nullptr);
     LineTo(dc, x, plot.bottom);
@@ -353,7 +463,7 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
 
   // Labels.
   SelectObject(dc, uiFont());
-  SetTextColor(dc, RGB(100, 100, 100));
+  SetTextColor(dc, theme().text_dim);
   std::wstring left_label =
       tr(L"frame size (bytes)    max ", L"帧大小（字节）    最大 ") +
       std::to_wstring(max_size) + tr(L" B", L" 字节");
@@ -379,6 +489,17 @@ void ChartView::paintTo(HDC target, const RECT& rc) {
     swprintf(fps_label, 64, L"%.2f fps", fps);
     TextOutW(dc, plot.right - sz.cx, plot.bottom + px(4), fps_label,
              static_cast<int>(wcslen(fps_label)));
+  }
+  if (anomalies_) {
+    ensureAnomalies();
+    wchar_t footer[128];
+    swprintf(
+        footer, 128,
+        tr(L"spikes %d  dips %d  large I %d", L"尖峰 %d  骤降 %d  I 帧过大 %d"),
+        anomaly_cache_.spikes, anomaly_cache_.dips, anomaly_cache_.large_i);
+    SetTextColor(dc, theme().bookmark_text);
+    TextOutW(dc, plot.left, plot.bottom + px(4), footer,
+             static_cast<int>(wcslen(footer)));
   }
 
   drawHoverOverlay(dc, rc);
@@ -437,7 +558,11 @@ void ChartView::paintBits(HDC dc, const RECT& rc) {
       bottom = bar.top;
     }
   }
-  SetTextColor(dc, RGB(100, 100, 100));
+  if (anomalies_)
+    drawAnomalyOverlay(dc, rc, true, static_cast<int>(max_total), plot.left,
+                       plot.right, plot.top, plot.bottom);
+
+  SetTextColor(dc, theme().text_dim);
   std::wstring title = tr(L"bit allocation (bits)", L"比特分配（bit）");
   TextOutW(dc, plot.left, px(2), title.c_str(), static_cast<int>(title.size()));
   double fps = stream_->fps();
@@ -446,9 +571,18 @@ void ChartView::paintBits(HDC dc, const RECT& rc) {
   int end = std::min(static_cast<int>(count), std::max(0, selected_) + 1);
   int start = std::max(0, end - window);
   double rate = stream_->windowBitrate(start, end);
-  wchar_t footer[128];
-  swprintf(footer, 128, L"window %.2f s  %.0f b/s",
+  wchar_t footer[256];
+  swprintf(footer, 256, L"window %.2f s  %.0f b/s",
            static_cast<double>(end - start) / fps, rate);
+  if (anomalies_) {
+    ensureAnomalies();
+    const size_t used = wcslen(footer);
+    swprintf(footer + used, 256 - used,
+             tr(L"   spikes %d  dips %d  large I %d",
+                L"   尖峰 %d  骤降 %d  I 帧过大 %d"),
+             anomaly_cache_.spikes, anomaly_cache_.dips,
+             anomaly_cache_.large_i);
+  }
   TextOutW(dc, plot.left, plot.bottom + px(4), footer,
            static_cast<int>(wcslen(footer)));
 }
@@ -461,7 +595,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
   int height = plot.bottom - plot.top;
   if (width <= 4 || height <= 4) return;
   if (!quality_) {
-    SetTextColor(dc, RGB(130, 130, 130));
+    SetTextColor(dc, theme().text_faint);
     RECT text_rc = rc;
     DrawTextW(dc, tr(L"No reference YUV loaded", L"未加载参考 YUV"), -1,
               &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -471,7 +605,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
   if (samples.empty()) return;
   const double kFloor = 20.0;
   const double kCeiling = 60.0;
-  HPEN grid_pen = CreatePen(PS_SOLID, 1, RGB(228, 228, 228));
+  HPEN grid_pen = CreatePen(PS_SOLID, 1, theme().grid);
   HGDIOBJ old_pen = SelectObject(dc, grid_pen);
   for (double level = kFloor; level <= kCeiling; level += 10.0) {
     const int y = plot.bottom - static_cast<int>((level - kFloor) /
@@ -480,7 +614,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
     LineTo(dc, plot.right, y);
     wchar_t label[16];
     swprintf(label, 16, L"%.0f", level);
-    SetTextColor(dc, RGB(140, 140, 140));
+    SetTextColor(dc, theme().text_faint);
     TextOutW(dc, plot.left, y - px(7), label, static_cast<int>(wcslen(label)));
   }
   SelectObject(dc, old_pen);
@@ -492,7 +626,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
   const int visible_span = std::min(viewSpan(), total - visible_first);
   const size_t visible_limit =
       static_cast<size_t>(visible_first + visible_span);
-  HBRUSH bar_brush = CreateSolidBrush(RGB(52, 108, 200));
+  HBRUSH bar_brush = CreateSolidBrush(theme().bar_p);
   HBRUSH ssim_brush = CreateSolidBrush(RGB(90, 170, 110));
   HPEN ssim_pen = CreatePen(PS_SOLID, 1, RGB(46, 148, 88));
   HGDIOBJ old = SelectObject(dc, ssim_pen);
@@ -532,7 +666,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
 
   if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
     int x = xForFrame(selected_, plot.left, width);
-    HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
+    HPEN marker = CreatePen(PS_SOLID, 2, theme().marker);
     HGDIOBJ previous = SelectObject(dc, marker);
     MoveToEx(dc, x, plot.top, nullptr);
     LineTo(dc, x, plot.bottom);
@@ -540,7 +674,7 @@ void ChartView::paintQuality(HDC dc, const RECT& rc) {
     DeleteObject(marker);
   }
 
-  SetTextColor(dc, RGB(100, 100, 100));
+  SetTextColor(dc, theme().text_dim);
   std::wstring title = tr(L"PSNR (dB) / SSIM", L"PSNR (dB) / SSIM");
   TextOutW(dc, plot.left, px(2), title.c_str(), static_cast<int>(title.size()));
   std::wstring right =
@@ -561,7 +695,7 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
   if (width <= 4 || height <= 4) return;
 
   if (!model.valid || model.samples.empty()) {
-    SetTextColor(dc, RGB(130, 130, 130));
+    SetTextColor(dc, theme().text_faint);
     std::wstring message =
         model.error.empty()
             ? tr(L"No HRD parameters in the active SPS",
@@ -573,14 +707,14 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
     return;
   }
 
-  HPEN grid_pen = CreatePen(PS_SOLID, 1, RGB(228, 228, 228));
+  HPEN grid_pen = CreatePen(PS_SOLID, 1, theme().grid);
   HGDIOBJ old_pen = SelectObject(dc, grid_pen);
   for (int i = 0; i <= 4; i++) {
     int y = plot.bottom - height * i / 4;
     MoveToEx(dc, plot.left, y, nullptr);
     LineTo(dc, plot.right, y);
   }
-  HPEN full_pen = CreatePen(PS_DASH, 1, RGB(150, 150, 150));
+  HPEN full_pen = CreatePen(PS_DASH, 1, theme().text_faint);
   SelectObject(dc, full_pen);
   MoveToEx(dc, plot.left, plot.top, nullptr);
   LineTo(dc, plot.right, plot.top);
@@ -588,8 +722,8 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
   DeleteObject(full_pen);
   DeleteObject(grid_pen);
 
-  HBRUSH bar_brush = CreateSolidBrush(RGB(52, 108, 200));
-  HBRUSH under_brush = CreateSolidBrush(RGB(196, 48, 48));
+  HBRUSH bar_brush = CreateSolidBrush(theme().bar_p);
+  HBRUSH under_brush = CreateSolidBrush(theme().bar_idr);
   const size_t count = model.samples.size();
   const int total = static_cast<int>(count);
   const int visible_first = std::min(viewFirst(), total - 1);
@@ -632,7 +766,7 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
 
   if (selected_ >= visible_first && selected_ < visible_first + visible_span) {
     int x = xForFrame(selected_, plot.left, width);
-    HPEN marker = CreatePen(PS_SOLID, 2, RGB(30, 30, 30));
+    HPEN marker = CreatePen(PS_SOLID, 2, theme().marker);
     HGDIOBJ old = SelectObject(dc, marker);
     MoveToEx(dc, x, plot.top, nullptr);
     LineTo(dc, x, plot.bottom);
@@ -640,7 +774,7 @@ void ChartView::paintCpb(HDC dc, const RECT& rc) {
     DeleteObject(marker);
   }
 
-  SetTextColor(dc, RGB(100, 100, 100));
+  SetTextColor(dc, theme().text_dim);
   std::wstring title = tr(L"CPB occupancy (%)", L"CPB 占用率（%）");
   TextOutW(dc, plot.left, px(2), title.c_str(), static_cast<int>(title.size()));
   wchar_t params[128];
@@ -721,6 +855,20 @@ std::vector<std::wstring> ChartView::tooltipLines(int frame) const {
       lines.emplace_back(text);
     }
   }
+  if (anomalies_ &&
+      (mode_ == ChartMode::FrameSize || mode_ == ChartMode::Bits)) {
+    ensureAnomalies();
+    if (frame < static_cast<int>(anomaly_cache_.flags.size())) {
+      const uint8_t flags = anomaly_cache_.flags[static_cast<size_t>(frame)];
+      if (flags != 0) {
+        std::wstring line = tr(L"anomaly:", L"异常：");
+        if (flags & 1) line += L" spike";
+        if (flags & 2) line += L" dip";
+        if (flags & 4) line += L" large I";
+        lines.push_back(line);
+      }
+    }
+  }
   if (f.has_timing && f.time_sec >= 0.0) {
     swprintf(text, 256, tr(L"time %.3f s", L"时间 %.3f s"), f.time_sec);
     lines.emplace_back(text);
@@ -738,7 +886,7 @@ void ChartView::drawHoverOverlay(HDC dc, const RECT& rc) {
   const int width = plot.right - plot.left;
   if (width <= 0) return;
   const int x = xForFrame(hover_frame_, plot.left, width);
-  HPEN pen = CreatePen(PS_DOT, 1, RGB(70, 70, 70));
+  HPEN pen = CreatePen(PS_DOT, 1, theme().text_dim);
   HGDIOBJ old = SelectObject(dc, pen);
   MoveToEx(dc, x, px(18), nullptr);
   LineTo(dc, x, plot.bottom);
@@ -774,10 +922,10 @@ void ChartView::drawTooltip(HDC dc, const RECT& rc) {
   y = std::max(static_cast<int>(rc.top) + px(4),
                std::min(y, static_cast<int>(rc.bottom) - box_h - px(4)));
   RECT box = {x, y, x + box_w, y + box_h};
-  HBRUSH fill = CreateSolidBrush(RGB(255, 255, 230));
+  HBRUSH fill = CreateSolidBrush(theme().tooltip_bg);
   FillRect(dc, &box, fill);
   DeleteObject(fill);
-  HPEN border = CreatePen(PS_SOLID, 1, RGB(110, 110, 110));
+  HPEN border = CreatePen(PS_SOLID, 1, theme().tooltip_border);
   HGDIOBJ old = SelectObject(dc, border);
   HGDIOBJ brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
   Rectangle(dc, box.left, box.top, box.right, box.bottom);
@@ -785,7 +933,7 @@ void ChartView::drawTooltip(HDC dc, const RECT& rc) {
   SelectObject(dc, old);
   DeleteObject(border);
   SetBkMode(dc, TRANSPARENT);
-  SetTextColor(dc, RGB(30, 30, 30));
+  SetTextColor(dc, theme().text);
   int line_y = box.top + pad;
   for (const std::wstring& line : lines) {
     RECT line_rc = {box.left + pad, line_y, box.right - pad, line_y + line_h};
