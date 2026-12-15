@@ -1465,10 +1465,11 @@ void updateStatus() {
     else if (g_app.overlay_frozen)
       right += tr(L"overlay 50%", L"叠加 50%");
     auto marker_it = g_app.frame_markers.find(g_app.current_frame);
-    if (marker_it != g_app.frame_markers.end() && !marker_it->second.empty())
-      right += right.empty() ? L"" : L"   ";
-    right +=
-        tr(L"marks ", L"标记 ") + std::to_wstring(marker_it->second.size());
+    if (marker_it != g_app.frame_markers.end() && !marker_it->second.empty()) {
+      if (!right.empty()) right += L"   ";
+      right +=
+          tr(L"marks ", L"标记 ") + std::to_wstring(marker_it->second.size());
+    }
   }
   SendMessageW(g_app.status, SB_SETTEXTW, 1,
                reinterpret_cast<LPARAM>(mid.c_str()));
